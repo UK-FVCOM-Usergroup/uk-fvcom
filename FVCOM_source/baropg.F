@@ -30,7 +30,20 @@
 !     CALCULATE THE BAROCLINIC PRESSURE GRADIENT IN SIGMA COORDINATES          |
 !==============================================================================|
 
-   SUBROUTINE BAROPG
+! Keep the ordinary entry point unchanged. Only the interval entry receives
+! an update event from INTERNAL_STEP's existing RHO_MEAN scheduler.
+SUBROUTINE BAROPG
+  IMPLICIT NONE
+  CALL BAROPG_REFERENCE_CORE(.FALSE.)
+END SUBROUTINE BAROPG
+
+SUBROUTINE BAROPG_INTERVAL(REFRESH_REFERENCE)
+  IMPLICIT NONE
+  LOGICAL, INTENT(IN) :: REFRESH_REFERENCE
+  CALL BAROPG_REFERENCE_CORE(REFRESH_REFERENCE)
+END SUBROUTINE BAROPG_INTERVAL
+
+   SUBROUTINE BAROPG_REFERENCE_CORE(REFRESH_INTERVAL)
 
 !==============================================================================|
    USE ALL_VARS
@@ -49,6 +62,7 @@
 
 
    IMPLICIT NONE
+   LOGICAL, INTENT(IN) :: REFRESH_INTERVAL
    ! Work shared by all methods: edge values and the two sigma integrals.
    REAL(SP) :: RIJK(0:N,3,KBM1), DRIJK1(0:N,3,KBM1), DRIJK2(0:N,KBM1)
    ! Reusable per-triangle work avoids allocating profiles inside the cell loop.
@@ -63,17 +77,22 @@
    ! Live donor validity lasts ONE call; frozen donor validity lasts as long as
    ! its private snapshot. Shared nodes need only one full profile check.
    LOGICAL, ALLOCATABLE :: DONOR_CHECKED(:)
-   LOGICAL, ALLOCATABLE, SAVE :: FROZEN_DONOR_CHECKED(:)
    LOGICAL :: PATCH_CHECKED(3+6*MX_NBR_ELEM)
    REAL(DP) :: PATCH_Z(3+6*MX_NBR_ELEM,KBM1), PATCH_RHO(3+6*MX_NBR_ELEM,KBM1)
    REAL(DP) :: PATCH_TOP(3+6*MX_NBR_ELEM), PATCH_BOTTOM(3+6*MX_NBR_ELEM)
    ! A private halo copy is refreshed per adaptive call and released on return.
    REAL(SP), ALLOCATABLE, TARGET :: REFERENCE_RHO(:,:)
-   ! Initial physical-z columns persist between calls for the frozen method.
-   REAL(DP), ALLOCATABLE, SAVE :: FROZEN_ZD(:,:), FROZEN_TOP(:), FROZEN_BOTTOM(:)
-   REAL(SP), ALLOCATABLE, SAVE :: FROZEN_RHO(:,:)
-   LOGICAL, SAVE :: FROZEN_PAR=.FALSE.
-   LOGICAL :: USE_NEIGHBOR_REFERENCE, USE_FROZEN_REFERENCE
+   ! Separate snapshots preserve permanently frozen and interval references
+   ! independently. Neither changes global RHO1/RHO or RMEAN1/RMEAN.
+   TYPE REFERENCE_SNAPSHOT
+     REAL(DP), ALLOCATABLE :: ZD(:,:), TOP(:), BOTTOM(:)
+     REAL(SP), ALLOCATABLE :: RHO(:,:)
+     LOGICAL, ALLOCATABLE :: DONOR_CHECKED(:)
+     LOGICAL :: PAR=.FALSE.
+   END TYPE REFERENCE_SNAPSHOT
+   TYPE(REFERENCE_SNAPSHOT), TARGET, SAVE :: FROZEN_CACHE, INTERVAL_CACHE
+   TYPE(REFERENCE_SNAPSHOT), POINTER :: STORED_REFERENCE
+   LOGICAL :: USE_NEIGHBOR_REFERENCE, USE_STORED_REFERENCE, USE_INTERVAL_REFERENCE
 # if defined (ICESHELF)
    REAL(SP) :: DRIJK3(0:N,KBM1), TMPZI(0:MT), TMPZI1(0:NT)
 # endif
@@ -124,10 +143,12 @@
    ! above. The numerical interpolation kernels below have explicit arguments.
 
    SUBROUTINE SELECT_REFERENCE_METHOD()
-     ! Keep the original sigma method and the two neighborhood references.
+     ! Select current, permanently frozen, or scheduled neighborhood donors.
      ! Reject unsupported names even when called outside INTERNAL_STEP.
      USE_NEIGHBOR_REFERENCE=.FALSE.
-     USE_FROZEN_REFERENCE=.FALSE.
+     USE_STORED_REFERENCE=.FALSE.
+     USE_INTERVAL_REFERENCE=.FALSE.
+     NULLIFY(STORED_REFERENCE)
      SELECT CASE (BAROCLINIC_PRESSURE_GRADIENT)
      CASE ('sigma levels')
        ! Original domain-wide reference, handled by the native path.
@@ -135,24 +156,34 @@
        USE_NEIGHBOR_REFERENCE=.TRUE.
      CASE ('sigma levels neighborhood mean frozen')
        USE_NEIGHBOR_REFERENCE=.TRUE.
-       USE_FROZEN_REFERENCE=.TRUE.
+       USE_STORED_REFERENCE=.TRUE.
+       STORED_REFERENCE=>FROZEN_CACHE
+     CASE ('sigma levels neighborhood mean interval')
+       USE_NEIGHBOR_REFERENCE=.TRUE.
+       USE_STORED_REFERENCE=.TRUE.
+       USE_INTERVAL_REFERENCE=.TRUE.
+       STORED_REFERENCE=>INTERVAL_CACHE
      CASE DEFAULT
        CALL FATAL_ERROR('Unsupported sigma pressure-gradient method',TRIM(BAROCLINIC_PRESSURE_GRADIENT))
      END SELECT
    END SUBROUTINE SELECT_REFERENCE_METHOD
 
    SUBROUTINE PREPARE_REFERENCE_STATE()
-     ! Refresh private halo donors before any neighborhood lookup. The frozen
-     ! method captures one persistent physical-z snapshot on first use.
-     LOGICAL :: NEED_DONOR_RHO
+     ! Refresh private halos only when current donor density is needed. Stored
+     ! methods capture on first use; interval mode also captures on scheduler events.
+     LOGICAL :: NEED_DONOR_RHO, REFRESH_SNAPSHOT
 
      CALL PREPARE_NEIGHBOR_TOPOLOGY
-     IF(.NOT.USE_FROZEN_REFERENCE) THEN
+     IF(.NOT.USE_STORED_REFERENCE) THEN
        ALLOCATE(DONOR_CHECKED(0:MT))
        DONOR_CHECKED=.FALSE.
      END IF
-     NEED_DONOR_RHO = (USE_NEIGHBOR_REFERENCE .AND. .NOT.USE_FROZEN_REFERENCE) .OR. &
-       (USE_FROZEN_REFERENCE .AND. .NOT.ALLOCATED(FROZEN_RHO))
+     REFRESH_SNAPSHOT=.FALSE.
+     IF(USE_STORED_REFERENCE) THEN
+       REFRESH_SNAPSHOT=.NOT.ALLOCATED(STORED_REFERENCE%RHO)
+       IF(USE_INTERVAL_REFERENCE .AND. REFRESH_INTERVAL) REFRESH_SNAPSHOT=.TRUE.
+     END IF
+     NEED_DONOR_RHO = .NOT.USE_STORED_REFERENCE .OR. REFRESH_SNAPSHOT
      IF(NEED_DONOR_RHO .AND. PAR) THEN
        ! Refresh a PRIVATE density copy for halo donors. No global field is written.
        ALLOCATE(REFERENCE_RHO(0:MT,KB))
@@ -161,7 +192,7 @@
        CALL AEXCHANGE(NC,MYID,NPROCS,REFERENCE_RHO)
 # endif
      END IF
-     IF(USE_FROZEN_REFERENCE) CALL CAPTURE_LOCAL_REFERENCE
+     IF(USE_STORED_REFERENCE) CALL CAPTURE_LOCAL_REFERENCE(REFRESH_SNAPSHOT)
    END SUBROUTINE PREPARE_REFERENCE_STATE
 
    SUBROUTINE PREPARE_NEIGHBOR_TOPOLOGY()
@@ -202,6 +233,9 @@
 
 #  if defined (ICESHELF)
      IF(USE_NEIGHBOR_REFERENCE) CALL FATAL_ERROR('Local reference is not implemented for ICESHELF')
+#  endif
+#  if defined (ENKF)
+     IF(USE_INTERVAL_REFERENCE) CALL FATAL_ERROR('Interval neighborhood reference is not implemented for ENKF')
 #  endif
    END SUBROUTINE CHECK_REFERENCE_SUPPORT
 
@@ -254,7 +288,7 @@
    END SUBROUTINE BUILD_LOCAL_DENSITY_TERMS
 
    SUBROUTINE BUILD_LOCAL_REFERENCE_ANOMALIES(CELL,NODE_DENSITY,CELL_DENSITY)
-     ! Both neighborhood methods subtract ONE common
+     ! All neighborhood methods subtract ONE common
      ! physical-z reference evaluated at each corner's own depth. Subtract the
      ! interpolated reference from the live element RHO as well, preserving any
      ! difference between RHO and a fresh arithmetic mean of RHO1.
@@ -265,7 +299,7 @@
      CALL LOAD_TRIANGLE_REFERENCE_QUERY(CELL)
      CALL BUILD_NEIGHBOR_REFERENCE(CELL,STATUS)
      IF(STATUS==2) THEN
-       IF(USE_FROZEN_REFERENCE) CALL FATAL_ERROR('Frozen reference has no initial wet donor at target depth')
+       IF(USE_STORED_REFERENCE) CALL FATAL_ERROR('Stored reference has no wet donor at target depth')
        ! No wet donor covers a target (e.g. shoreline): retain original reference.
        DO J=1,3
          NODE_ID=NV(CELL,J)
@@ -305,8 +339,8 @@
 
      PATCH_COUNT=PATCH_OFFSET(CELL)-PATCH_OFFSET(CELL-1)
      PATCH_NODES(1:PATCH_COUNT)=PATCH_NODE_CACHE(PATCH_OFFSET(CELL-1)+1:PATCH_OFFSET(CELL))
-     CALL LOAD_NEIGHBOR_COLUMNS(USE_FROZEN_REFERENCE)
-     CALL EVALUATE_NEIGHBOR_REFERENCE(USE_FROZEN_REFERENCE,STATUS)
+     CALL LOAD_NEIGHBOR_COLUMNS(USE_STORED_REFERENCE)
+     CALL EVALUATE_NEIGHBOR_REFERENCE(USE_STORED_REFERENCE,STATUS)
    END SUBROUTINE BUILD_NEIGHBOR_REFERENCE
 
    SUBROUTINE LOAD_NEIGHBOR_COLUMNS(FROZEN)
@@ -319,16 +353,16 @@
      DO P=1,PATCH_COUNT
        NODE_ID=PATCH_NODES(P)
        IF(FROZEN) THEN
-         PATCH_BOTTOM(P)=FROZEN_BOTTOM(NODE_ID)
-         PATCH_TOP(P)=FROZEN_TOP(NODE_ID)
+         PATCH_BOTTOM(P)=STORED_REFERENCE%BOTTOM(NODE_ID)
+         PATCH_TOP(P)=STORED_REFERENCE%TOP(NODE_ID)
          IF(PATCH_TOP(P)<=PATCH_BOTTOM(P)) THEN
            PATCH_Z(P,:)=0.0_DP
            PATCH_RHO(P,:)=0.0_DP
            CYCLE
          END IF
          ! Wet profiles are assigned in full; do not zero them just beforehand.
-         PATCH_Z(P,:)=FROZEN_ZD(NODE_ID,:)+PATCH_TOP(P)
-         PATCH_RHO(P,:)=REAL(FROZEN_RHO(NODE_ID,:),DP)
+         PATCH_Z(P,:)=STORED_REFERENCE%ZD(NODE_ID,:)+PATCH_TOP(P)
+         PATCH_RHO(P,:)=REAL(STORED_REFERENCE%RHO(NODE_ID,:),DP)
          CYCLE
        END IF
        PATCH_BOTTOM(P)=-REAL(H(NODE_ID),DP)
@@ -360,7 +394,7 @@
      INTEGER, INTENT(OUT) :: STATUS
 
      IF(FROZEN) THEN
-       PATCH_CHECKED(1:PATCH_COUNT)=FROZEN_DONOR_CHECKED(PATCH_NODES(1:PATCH_COUNT))
+       PATCH_CHECKED(1:PATCH_COUNT)=STORED_REFERENCE%DONOR_CHECKED(PATCH_NODES(1:PATCH_COUNT))
      ELSE
        PATCH_CHECKED(1:PATCH_COUNT)=DONOR_CHECKED(PATCH_NODES(1:PATCH_COUNT))
      END IF
@@ -377,7 +411,7 @@
          DONOR_CHECKED=PATCH_CHECKED(1:PATCH_COUNT))
      END IF
      IF(FROZEN) THEN
-       FROZEN_DONOR_CHECKED(PATCH_NODES(1:PATCH_COUNT))=PATCH_CHECKED(1:PATCH_COUNT)
+       STORED_REFERENCE%DONOR_CHECKED(PATCH_NODES(1:PATCH_COUNT))=PATCH_CHECKED(1:PATCH_COUNT)
      ELSE
        DONOR_CHECKED(PATCH_NODES(1:PATCH_COUNT))=PATCH_CHECKED(1:PATCH_COUNT)
      END IF
@@ -548,39 +582,46 @@
      END DO
    END SUBROUTINE SCALE_PRESSURE_FORCE
 
-   ! Initial-state storage for the frozen neighborhood reference.
-   SUBROUTINE CAPTURE_LOCAL_REFERENCE
+   ! Capture current donor density AND physical-z geometry. Between scheduled
+   ! updates it is a fixed function of physical z, not fixed sigma samples.
+   SUBROUTINE CAPTURE_LOCAL_REFERENCE(REPLACE_SNAPSHOT)
+     LOGICAL, INTENT(IN) :: REPLACE_SNAPSHOT
      INTEGER :: NODE
-     IF(ALLOCATED(FROZEN_RHO)) THEN
-       IF(SIZE(FROZEN_RHO,1)/=MT+1 .OR. SIZE(FROZEN_RHO,2)/=KBM1 .OR. (FROZEN_PAR.NEQV.PAR)) &
-         CALL FATAL_ERROR('Frozen reference grid or execution mode changed')
-       RETURN
-     END IF
-     ALLOCATE(FROZEN_RHO(0:MT,KBM1),FROZEN_ZD(0:MT,KBM1))
-     ALLOCATE(FROZEN_TOP(0:MT),FROZEN_BOTTOM(0:MT))
-     ALLOCATE(FROZEN_DONOR_CHECKED(0:MT))
-     FROZEN_DONOR_CHECKED=.FALSE.
-     IF(PAR) THEN
-       FROZEN_RHO=REFERENCE_RHO(:,1:KBM1)
+     IF(ALLOCATED(STORED_REFERENCE%RHO)) THEN
+       IF(SIZE(STORED_REFERENCE%RHO,1)/=MT+1 .OR. SIZE(STORED_REFERENCE%RHO,2)/=KBM1 .OR. (STORED_REFERENCE%PAR.NEQV.PAR)) &
+         CALL FATAL_ERROR('Stored reference grid or execution mode changed')
+       IF(.NOT.REPLACE_SNAPSHOT) RETURN
      ELSE
-       FROZEN_RHO=RHO1(:,1:KBM1)
+       ALLOCATE(STORED_REFERENCE%RHO(0:MT,KBM1),STORED_REFERENCE%ZD(0:MT,KBM1))
+       ALLOCATE(STORED_REFERENCE%TOP(0:MT),STORED_REFERENCE%BOTTOM(0:MT))
+       ALLOCATE(STORED_REFERENCE%DONOR_CHECKED(0:MT))
      END IF
-     FROZEN_TOP=REAL(EL,DP)
-     FROZEN_BOTTOM=-REAL(H,DP)
+     STORED_REFERENCE%DONOR_CHECKED=.FALSE.
+     IF(PAR) THEN
+       STORED_REFERENCE%RHO=REFERENCE_RHO(:,1:KBM1)
+     ELSE
+       STORED_REFERENCE%RHO=RHO1(:,1:KBM1)
+     END IF
+     STORED_REFERENCE%TOP=REAL(EL,DP)
+     STORED_REFERENCE%BOTTOM=-REAL(H,DP)
 # if defined (ICE_EMBEDDING)
-     FROZEN_TOP=FROZEN_TOP-REAL(QTHICE,DP)
+     STORED_REFERENCE%TOP=STORED_REFERENCE%TOP-REAL(QTHICE,DP)
 # endif
-     FROZEN_ZD=0.0_DP
+     STORED_REFERENCE%ZD=0.0_DP
      DO NODE=1,MT
 # if defined (WET_DRY)
-       IF(WETTING_DRYING_ON .AND. ISWETN(NODE)==0) FROZEN_TOP(NODE)=FROZEN_BOTTOM(NODE)
+       IF(WETTING_DRYING_ON .AND. ISWETN(NODE)==0) STORED_REFERENCE%TOP(NODE)=STORED_REFERENCE%BOTTOM(NODE)
 # endif
-       IF(FROZEN_TOP(NODE)<=FROZEN_BOTTOM(NODE)) CYCLE
-       FROZEN_ZD(NODE,:)=REAL(ZZ(NODE,1:KBM1),DP)*REAL(D(NODE),DP)
+       IF(STORED_REFERENCE%TOP(NODE)<=STORED_REFERENCE%BOTTOM(NODE)) CYCLE
+       STORED_REFERENCE%ZD(NODE,:)=REAL(ZZ(NODE,1:KBM1),DP)*REAL(D(NODE),DP)
      END DO
-     FROZEN_PAR=PAR
+     STORED_REFERENCE%PAR=PAR
      IF(SERIAL .OR. MYID==1) THEN
-       WRITE(IPT,*) 'BAROPG: neighborhood reference frozen at first call (physical z)'
+       IF(USE_INTERVAL_REFERENCE) THEN
+         WRITE(IPT,*) 'BAROPG: interval neighborhood reference captured (physical z)'
+       ELSE
+         WRITE(IPT,*) 'BAROPG: neighborhood reference frozen at first call (physical z)'
+       END IF
      END IF
    END SUBROUTINE CAPTURE_LOCAL_REFERENCE
 
@@ -705,4 +746,4 @@
      STATUS=0
    END SUBROUTINE NEIGHBOR_RMEAN
 
-   END SUBROUTINE BAROPG
+   END SUBROUTINE BAROPG_REFERENCE_CORE

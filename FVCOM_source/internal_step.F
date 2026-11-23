@@ -123,6 +123,7 @@ SUBROUTINE INTERNAL_STEP
   IMPLICIT NONE
   INTEGER :: I,J,K
   REAL(SP) :: UTMP,VTMP
+  LOGICAL :: REFRESH_BAROPG_REFERENCE
 # if defined (ICE)
     real(SP) :: DUVI,ice_ocnDX,ice_ocnDY
 # endif
@@ -563,12 +564,16 @@ SUBROUTINE INTERNAL_STEP
     CALL ADVECTION_EDGE_GCY(ADVX,ADVY)          !Calculate 3-D Adv/Diff       !
 #   endif
 # endif
+  ! Share the ORIGINAL RHO_MEAN update events with the local interval method.
+  ! This flag is local to this internal step; BAROPG keeps its own private state.
+  REFRESH_BAROPG_REFERENCE=.FALSE.
 # if defined (ENKF)
 # if !defined (DATA_ASSIM)
   IF(RECALCULATE_RHO_MEAN) THEN
      IF(RECALC_RHO_MEAN .LT. IntTime)THEN
          IF (RECALC_RHO_MEAN_ENKF(ENKF_memberCONTR)==0) THEN
             CALL RHO_PMEAN 
+            REFRESH_BAROPG_REFERENCE=.TRUE.
             RECALC_RHO_MEAN_ENKF(ENKF_memberCONTR)=1
             IF (RECALC_RHO_MEAN_ENKF(ENKF_NENS)==1) THEN
                 RECALC_RHO_MEAN_ENKF=0
@@ -583,6 +588,7 @@ SUBROUTINE INTERNAL_STEP
      IF(RECALC_RHO_MEAN .LT. IntTime)THEN
         RECALC_RHO_MEAN = RECALC_RHO_MEAN + DELT_RHO_MEAN
         CALL RHO_PMEAN    
+        REFRESH_BAROPG_REFERENCE=.TRUE.
      END IF
   END IF
 
@@ -593,6 +599,8 @@ SUBROUTINE INTERNAL_STEP
      CASE ('sigma levels', 'sigma levels neighborhood mean', &
            'sigma levels neighborhood mean frozen')
         CALL BAROPG
+     CASE ('sigma levels neighborhood mean interval')
+        CALL BAROPG_INTERVAL(REFRESH_BAROPG_REFERENCE)
      CASE('z coordinates')
         CALL PHY_BAROPG  !Z Level Pressure Gradient    !
      CASE DEFAULT
