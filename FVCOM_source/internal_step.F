@@ -590,17 +590,9 @@ SUBROUTINE INTERNAL_STEP
 
   IF(.NOT. BAROTROPIC)THEN                    !Barotropic Flow ?            !
      SELECT CASE(BAROCLINIC_PRESSURE_GRADIENT)
-     CASE ('sigma levels pj44', 'sigma levels pj44 faces')
-        CALL BAROPG_PJ44
-     CASE ('sigma levels local cubic')
+     CASE ('sigma levels', 'sigma levels neighborhood mean', &
+           'sigma levels neighborhood mean frozen')
         CALL BAROPG
-     CASE ("sigma levels deep reference", "sigma levels neighborhood mean", &
-           "sigma levels deep reference frozen", "sigma levels neighborhood mean frozen", &
-           "sigma levels neighborhood mean partial")
-        CALL BAROPG      !Private physical-z reference in the native sigma operator.
-     CASE ("sigma levels v2 shear", "sigma levels", "sigma levels local mean", &
-           "sigma levels local z mean", "sigma levels local z mean v2")
-        CALL BAROPG      !Sigma Level Pressure Gradient!
      CASE('z coordinates')
         CALL PHY_BAROPG  !Z Level Pressure Gradient    !
      CASE DEFAULT
