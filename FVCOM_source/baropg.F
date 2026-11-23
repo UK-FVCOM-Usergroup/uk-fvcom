@@ -55,6 +55,16 @@
    REAL(SP) :: LOCAL_RHO(3,KBM1), LOCAL_RHO_C(KBM1)
    REAL(DP) :: REFERENCE_Z(3,KBM1), REFERENCE_RAW(3,KBM1), REFERENCE_RHO_AT_Z(3,KBM1)
    INTEGER :: PATCH_NODES(3+6*MX_NBR_ELEM), PATCH_COUNT
+   ! Connectivity and global-ID ordering do not change during a model run.
+   ! Store the unique vertex rings compactly, rather than rebuilding each step.
+   INTEGER, ALLOCATABLE, SAVE :: PATCH_OFFSET(:), PATCH_NODE_CACHE(:)
+   INTEGER, SAVE :: PATCH_SHAPE(10)=0
+   LOGICAL, SAVE :: PATCH_PAR=.FALSE.
+   ! Live donor validity lasts ONE call; frozen donor validity lasts as long as
+   ! its private snapshot. Shared nodes need only one full profile check.
+   LOGICAL, ALLOCATABLE :: DONOR_CHECKED(:)
+   LOGICAL, ALLOCATABLE, SAVE :: FROZEN_DONOR_CHECKED(:)
+   LOGICAL :: PATCH_CHECKED(3+6*MX_NBR_ELEM)
    REAL(DP) :: PATCH_Z(3+6*MX_NBR_ELEM,KBM1), PATCH_RHO(3+6*MX_NBR_ELEM,KBM1)
    REAL(DP) :: PATCH_TOP(3+6*MX_NBR_ELEM), PATCH_BOTTOM(3+6*MX_NBR_ELEM)
    ! A private halo copy is refreshed per adaptive call and released on return.
@@ -72,8 +82,8 @@
 
    ! 1. Select the reference and prepare any private donor/cache state.
    CALL SELECT_REFERENCE_METHOD
-   CALL PREPARE_REFERENCE_STATE
    CALL CHECK_REFERENCE_SUPPORT
+   IF(USE_NEIGHBOR_REFERENCE) CALL PREPARE_REFERENCE_STATE
 
    ! The native domain method temporarily subtracts global reference fields.
    ! Every local method instead uses private anomalies built below.
@@ -136,6 +146,11 @@
      ! method captures one persistent physical-z snapshot on first use.
      LOGICAL :: NEED_DONOR_RHO
 
+     CALL PREPARE_NEIGHBOR_TOPOLOGY
+     IF(.NOT.USE_FROZEN_REFERENCE) THEN
+       ALLOCATE(DONOR_CHECKED(0:MT))
+       DONOR_CHECKED=.FALSE.
+     END IF
      NEED_DONOR_RHO = (USE_NEIGHBOR_REFERENCE .AND. .NOT.USE_FROZEN_REFERENCE) .OR. &
        (USE_FROZEN_REFERENCE .AND. .NOT.ALLOCATED(FROZEN_RHO))
      IF(NEED_DONOR_RHO .AND. PAR) THEN
@@ -148,6 +163,38 @@
      END IF
      IF(USE_FROZEN_REFERENCE) CALL CAPTURE_LOCAL_REFERENCE
    END SUBROUTINE PREPARE_REFERENCE_STATE
+
+   SUBROUTINE PREPARE_NEIGHBOR_TOPOLOGY()
+     ! NV, NTVE, NBVE and NGID_X are fixed after grid/partition setup. Validate,
+     ! deduplicate and sort every owned cell's ring once. Two setup passes keep
+     ! only the actual donor IDs, not the much larger worst-case rectangular list.
+     ! A changed layout/execution mode rebuilds the cache. Replacing connectivity
+     ! in place with the same dimensions is outside FVCOM's fixed-grid lifecycle.
+     INTEGER :: CELL,STATUS,SHAPE_NOW(10),FIRST,LAST
+
+     SHAPE_NOW=[N,NT,M,MT,SIZE(NV,1),SIZE(NTVE),SIZE(NBVE,1),SIZE(NBVE,2),MX_NBR_ELEM,MYID]
+     IF(ALLOCATED(PATCH_OFFSET)) THEN
+       IF(ALL(PATCH_SHAPE==SHAPE_NOW) .AND. (PATCH_PAR.EQV.PAR)) RETURN
+       DEALLOCATE(PATCH_OFFSET,PATCH_NODE_CACHE)
+     END IF
+     ALLOCATE(PATCH_OFFSET(0:N))
+     PATCH_OFFSET(0)=0
+     DO CELL=1,N
+       CALL REFERENCE_NEIGHBORS(CELL,PATCH_NODES,PATCH_COUNT,STATUS)
+       IF(STATUS/=0) CALL FATAL_ERROR('Incomplete topology for neighborhood reference')
+       PATCH_OFFSET(CELL)=PATCH_OFFSET(CELL-1)+PATCH_COUNT
+     END DO
+     ALLOCATE(PATCH_NODE_CACHE(PATCH_OFFSET(N)))
+     DO CELL=1,N
+       CALL REFERENCE_NEIGHBORS(CELL,PATCH_NODES,PATCH_COUNT,STATUS)
+       IF(STATUS/=0) CALL FATAL_ERROR('Incomplete topology for neighborhood reference')
+       FIRST=PATCH_OFFSET(CELL-1)+1
+       LAST=PATCH_OFFSET(CELL)
+       PATCH_NODE_CACHE(FIRST:LAST)=PATCH_NODES(1:PATCH_COUNT)
+     END DO
+     PATCH_SHAPE=SHAPE_NOW
+     PATCH_PAR=PAR
+   END SUBROUTINE PREPARE_NEIGHBOR_TOPOLOGY
 
    SUBROUTINE CHECK_REFERENCE_SUPPORT()
      ! Preserve the explicit guard: local references do not yet have consistent
@@ -186,7 +233,7 @@
 
      DO CELL=1,N
 # if defined (WET_DRY)
-       ! Use the force stencil's wet mask before touching any local profiles.
+       ! Use the force stencils wet mask before touching any local profiles.
        IF(ISWETCT(CELL)*ISWETC(CELL) /= 1) CYCLE
        IF(ALL(H(NV(CELL,:)) <= STATIC_SSH_ADJ)) CYCLE
 # endif
@@ -256,8 +303,8 @@
      INTEGER, INTENT(IN) :: CELL
      INTEGER, INTENT(OUT) :: STATUS
 
-     CALL REFERENCE_NEIGHBORS(CELL,PATCH_NODES,PATCH_COUNT,STATUS)
-     IF(STATUS/=0) CALL FATAL_ERROR('Incomplete topology for neighborhood reference')
+     PATCH_COUNT=PATCH_OFFSET(CELL)-PATCH_OFFSET(CELL-1)
+     PATCH_NODES(1:PATCH_COUNT)=PATCH_NODE_CACHE(PATCH_OFFSET(CELL-1)+1:PATCH_OFFSET(CELL))
      CALL LOAD_NEIGHBOR_COLUMNS(USE_FROZEN_REFERENCE)
      CALL EVALUATE_NEIGHBOR_REFERENCE(USE_FROZEN_REFERENCE,STATUS)
    END SUBROUTINE BUILD_NEIGHBOR_REFERENCE
@@ -274,9 +321,12 @@
        IF(FROZEN) THEN
          PATCH_BOTTOM(P)=FROZEN_BOTTOM(NODE_ID)
          PATCH_TOP(P)=FROZEN_TOP(NODE_ID)
-         PATCH_Z(P,:)=0.0_DP
-         PATCH_RHO(P,:)=0.0_DP
-         IF(PATCH_TOP(P)<=PATCH_BOTTOM(P)) CYCLE
+         IF(PATCH_TOP(P)<=PATCH_BOTTOM(P)) THEN
+           PATCH_Z(P,:)=0.0_DP
+           PATCH_RHO(P,:)=0.0_DP
+           CYCLE
+         END IF
+         ! Wet profiles are assigned in full; do not zero them just beforehand.
          PATCH_Z(P,:)=FROZEN_ZD(NODE_ID,:)+PATCH_TOP(P)
          PATCH_RHO(P,:)=REAL(FROZEN_RHO(NODE_ID,:),DP)
          CYCLE
@@ -289,9 +339,11 @@
 # if defined (WET_DRY)
        IF(WETTING_DRYING_ON .AND. ISWETN(NODE_ID)==0) PATCH_TOP(P)=PATCH_BOTTOM(P)
 # endif
-       PATCH_Z(P,:)=0.0_DP
-       PATCH_RHO(P,:)=0.0_DP
-       IF(PATCH_TOP(P)<=PATCH_BOTTOM(P)) CYCLE
+       IF(PATCH_TOP(P)<=PATCH_BOTTOM(P)) THEN
+         PATCH_Z(P,:)=0.0_DP
+         PATCH_RHO(P,:)=0.0_DP
+         CYCLE
+       END IF
        PATCH_Z(P,:)=REAL(ZZ(NODE_ID,1:KBM1),DP)*REAL(D(NODE_ID),DP)+PATCH_TOP(P)
        IF(PAR) THEN
          PATCH_RHO(P,:)=REAL(REFERENCE_RHO(NODE_ID,1:KBM1),DP)
@@ -308,14 +360,26 @@
      INTEGER, INTENT(OUT) :: STATUS
 
      IF(FROZEN) THEN
+       PATCH_CHECKED(1:PATCH_COUNT)=FROZEN_DONOR_CHECKED(PATCH_NODES(1:PATCH_COUNT))
+     ELSE
+       PATCH_CHECKED(1:PATCH_COUNT)=DONOR_CHECKED(PATCH_NODES(1:PATCH_COUNT))
+     END IF
+     IF(FROZEN) THEN
        ! Extend the entire frozen mean constantly above its initial surface.
        CALL NEIGHBOR_RMEAN(KBM1,PATCH_Z(1:PATCH_COUNT,:),PATCH_RHO(1:PATCH_COUNT,:), &
          PATCH_TOP(1:PATCH_COUNT),PATCH_BOTTOM(1:PATCH_COUNT),REFERENCE_Z,REFERENCE_RHO_AT_Z,STATUS, &
          TOP_CAP=MAXVAL(PATCH_TOP(1:PATCH_COUNT), &
-           MASK=PATCH_TOP(1:PATCH_COUNT)>PATCH_BOTTOM(1:PATCH_COUNT)))
+           MASK=PATCH_TOP(1:PATCH_COUNT)>PATCH_BOTTOM(1:PATCH_COUNT)), &
+         DONOR_CHECKED=PATCH_CHECKED(1:PATCH_COUNT))
      ELSE
        CALL NEIGHBOR_RMEAN(KBM1,PATCH_Z(1:PATCH_COUNT,:),PATCH_RHO(1:PATCH_COUNT,:), &
-         PATCH_TOP(1:PATCH_COUNT),PATCH_BOTTOM(1:PATCH_COUNT),REFERENCE_Z,REFERENCE_RHO_AT_Z,STATUS)
+         PATCH_TOP(1:PATCH_COUNT),PATCH_BOTTOM(1:PATCH_COUNT),REFERENCE_Z,REFERENCE_RHO_AT_Z,STATUS, &
+         DONOR_CHECKED=PATCH_CHECKED(1:PATCH_COUNT))
+     END IF
+     IF(FROZEN) THEN
+       FROZEN_DONOR_CHECKED(PATCH_NODES(1:PATCH_COUNT))=PATCH_CHECKED(1:PATCH_COUNT)
+     ELSE
+       DONOR_CHECKED(PATCH_NODES(1:PATCH_COUNT))=PATCH_CHECKED(1:PATCH_COUNT)
      END IF
    END SUBROUTINE EVALUATE_NEIGHBOR_REFERENCE
 
@@ -494,6 +558,8 @@
      END IF
      ALLOCATE(FROZEN_RHO(0:MT,KBM1),FROZEN_ZD(0:MT,KBM1))
      ALLOCATE(FROZEN_TOP(0:MT),FROZEN_BOTTOM(0:MT))
+     ALLOCATE(FROZEN_DONOR_CHECKED(0:MT))
+     FROZEN_DONOR_CHECKED=.FALSE.
      IF(PAR) THEN
        FROZEN_RHO=REFERENCE_RHO(:,1:KBM1)
      ELSE
@@ -565,7 +631,7 @@
    END SUBROUTINE REFERENCE_NEIGHBORS
 
    ! Physical-z neighborhood mean, with depth-dependent donor coverage.
-   PURE SUBROUTINE NEIGHBOR_RMEAN(NLAY,Z,R,TOP,BOTTOM,QUERY_Z,REF,STATUS,TOP_CAP)
+   PURE SUBROUTINE NEIGHBOR_RMEAN(NLAY,Z,R,TOP,BOTTOM,QUERY_Z,REF,STATUS,TOP_CAP,DONOR_CHECKED)
      ! Equal-weight mean at each physical z; each unique wet node counts once.
      ! End values are constant only between sample centres and that node's
      ! water boundary. A donor never contributes below its physical bottom.
@@ -575,24 +641,39 @@
      REAL(DP), INTENT(OUT) :: REF(3,NLAY)
      INTEGER, INTENT(OUT) :: STATUS
      REAL(DP), OPTIONAL, INTENT(IN) :: TOP_CAP
+     ! Optional validity belongs to immutable donor columns, never query depths.
+     ! Production resets live donors at every BAROPG entry. Standalone callers
+     ! omit this argument to retain full validation on every invocation.
+     LOGICAL, OPTIONAL, INTENT(INOUT) :: DONOR_CHECKED(:)
+     LOGICAL :: CHECK_COLUMN
      INTEGER :: COUNT(3,NLAY),DONOR,NODE,K,LOWER
      REAL(DP) :: QUERY,VALUE,WEIGHT
      STATUS=1
      REF=0.0_DP
      COUNT=0
      IF(NLAY<1 .OR. SIZE(Z,1)<1) RETURN
+     IF(PRESENT(DONOR_CHECKED)) THEN
+       IF(SIZE(DONOR_CHECKED)/=SIZE(Z,1)) RETURN
+     END IF
      IF(.NOT.ALL(IEEE_IS_FINITE(QUERY_Z))) RETURN
      IF(NLAY>1) THEN
        IF(ANY(QUERY_Z(:,1:NLAY-1)<=QUERY_Z(:,2:NLAY))) RETURN
      END IF
      DO DONOR=1,SIZE(Z,1)
-       IF(.NOT.IEEE_IS_FINITE(TOP(DONOR)) .OR. .NOT.IEEE_IS_FINITE(BOTTOM(DONOR))) RETURN
-       IF(TOP(DONOR)<=BOTTOM(DONOR)) CYCLE
-       IF(.NOT.ALL(IEEE_IS_FINITE(Z(DONOR,:))) .OR. .NOT.ALL(IEEE_IS_FINITE(R(DONOR,:)))) RETURN
-       IF(Z(DONOR,1)>TOP(DONOR) .OR. Z(DONOR,NLAY)<BOTTOM(DONOR)) RETURN
-       IF(NLAY>1) THEN
-         IF(ANY(Z(DONOR,1:NLAY-1)<=Z(DONOR,2:NLAY))) RETURN
+       CHECK_COLUMN=.TRUE.
+       IF(PRESENT(DONOR_CHECKED)) CHECK_COLUMN=.NOT.DONOR_CHECKED(DONOR)
+       IF(CHECK_COLUMN) THEN
+         IF(.NOT.IEEE_IS_FINITE(TOP(DONOR)) .OR. .NOT.IEEE_IS_FINITE(BOTTOM(DONOR))) RETURN
+         IF(TOP(DONOR)>BOTTOM(DONOR)) THEN
+           IF(.NOT.ALL(IEEE_IS_FINITE(Z(DONOR,:))) .OR. .NOT.ALL(IEEE_IS_FINITE(R(DONOR,:)))) RETURN
+           IF(Z(DONOR,1)>TOP(DONOR) .OR. Z(DONOR,NLAY)<BOTTOM(DONOR)) RETURN
+           IF(NLAY>1) THEN
+             IF(ANY(Z(DONOR,1:NLAY-1)<=Z(DONOR,2:NLAY))) RETURN
+           END IF
+         END IF
+         IF(PRESENT(DONOR_CHECKED)) DONOR_CHECKED(DONOR)=.TRUE.
        END IF
+       IF(TOP(DONOR)<=BOTTOM(DONOR)) CYCLE
        DO NODE=1,3
          LOWER=1
          DO K=1,NLAY
