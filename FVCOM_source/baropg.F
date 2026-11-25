@@ -288,8 +288,8 @@ END SUBROUTINE BAROPG_INTERVAL
    END SUBROUTINE BUILD_LOCAL_DENSITY_TERMS
 
    SUBROUTINE BUILD_LOCAL_REFERENCE_ANOMALIES(CELL,NODE_DENSITY,CELL_DENSITY)
-     ! All neighborhood methods subtract ONE common
-     ! physical-z reference evaluated at each corner's own depth. Subtract the
+     ! All neighborhood methods subtract ONE common z reference, evaluated at
+     ! each corner's own rest depth (REST_COLUMN). Subtract the
      ! interpolated reference from the live element RHO as well, preserving any
      ! difference between RHO and a fresh arithmetic mean of RHO1.
      INTEGER, INTENT(IN) :: CELL
@@ -315,25 +315,46 @@ END SUBROUTINE BAROPG_INTERVAL
    END SUBROUTINE BUILD_LOCAL_REFERENCE_ANOMALIES
 
    SUBROUTINE LOAD_TRIANGLE_REFERENCE_QUERY(CELL)
-     ! Targets use RHO_PMEAN coordinates (ZZ*D + EL), not DT/ET. Preserve the
-     ! evaluation order with ICE_EMBEDDING; donor coordinates are built separately.
+     ! Targets use the rest geometry (REST_COLUMN), not ZZ*D + EL: a reference
+     ! taken at the current depths follows the free surface, and the lagged
+     ! baroclinic force then feeds surface seiches. Donors use the same geometry.
      INTEGER, INTENT(IN) :: CELL
      INTEGER :: J,IJK
+     REAL(DP) :: TOP,THICKNESS
 
      DO J=1,3
        IJK=NV(CELL,J)
-       ! Same physical depth convention as the existing RHO_PMEAN.
-       REFERENCE_Z(J,:)=REAL(ZZ(IJK,1:KBM1),DP)*REAL(D(IJK),DP)+REAL(EL(IJK),DP)
-# if defined (ICE_EMBEDDING)
-       REFERENCE_Z(J,:)=REFERENCE_Z(J,:)-REAL(QTHICE(IJK),DP)
-# endif
+       CALL REST_COLUMN(IJK,TOP,THICKNESS)
+       REFERENCE_Z(J,:)=REAL(ZZ(IJK,1:KBM1),DP)*THICKNESS+TOP
        REFERENCE_RAW(J,:)=REAL(RHO1(IJK,1:KBM1),DP)
      END DO
    END SUBROUTINE LOAD_TRIANGLE_REFERENCE_QUERY
 
+   SUBROUTINE REST_COLUMN(NODE,TOP,THICKNESS)
+     ! A node's column with the sea level at rest (EL = 0; under the ice draft
+     ! with ICE_EMBEDDING). Layer centres at ZZ*THICKNESS + TOP are fixed on
+     ! sigma, as RMEAN1 is, so the anomaly does not follow the free surface.
+     ! With WET_DRY a column is kept at least MIN_DEPTH thick on its bottom, so
+     ! wet nodes above the rest level stay ordered.
+     INTEGER, INTENT(IN) :: NODE
+     REAL(DP), INTENT(OUT) :: TOP,THICKNESS
+
+     TOP=0.0_DP
+# if defined (ICE_EMBEDDING)
+     TOP=TOP-REAL(QTHICE(NODE),DP)
+# endif
+     THICKNESS=TOP+REAL(H(NODE),DP)
+# if defined (WET_DRY)
+     IF(WETTING_DRYING_ON .AND. THICKNESS<REAL(MIN_DEPTH,DP)) THEN
+       THICKNESS=REAL(MIN_DEPTH,DP)
+       TOP=THICKNESS-REAL(H(NODE),DP)
+     END IF
+# endif
+   END SUBROUTINE REST_COLUMN
+
    SUBROUTINE BUILD_NEIGHBOR_REFERENCE(CELL,STATUS)
      ! One vertex ring, unique nodes, current or frozen columns. The helper mean
-     ! includes each wet donor only over its own physical water column.
+     ! includes each wet donor only over its own (rest) water column.
      INTEGER, INTENT(IN) :: CELL
      INTEGER, INTENT(OUT) :: STATUS
 
@@ -349,6 +370,7 @@ END SUBROUTINE BAROPG_INTERVAL
      ! Current density halos come from REFERENCE_RHO, never a global-field write.
      LOGICAL, INTENT(IN) :: FROZEN
      INTEGER :: P,NODE_ID
+     REAL(DP) :: THICKNESS
 
      DO P=1,PATCH_COUNT
        NODE_ID=PATCH_NODES(P)
@@ -366,10 +388,7 @@ END SUBROUTINE BAROPG_INTERVAL
          CYCLE
        END IF
        PATCH_BOTTOM(P)=-REAL(H(NODE_ID),DP)
-       PATCH_TOP(P)=REAL(EL(NODE_ID),DP)
-# if defined (ICE_EMBEDDING)
-       PATCH_TOP(P)=PATCH_TOP(P)-REAL(QTHICE(NODE_ID),DP)
-# endif
+       CALL REST_COLUMN(NODE_ID,PATCH_TOP(P),THICKNESS)
 # if defined (WET_DRY)
        IF(WETTING_DRYING_ON .AND. ISWETN(NODE_ID)==0) PATCH_TOP(P)=PATCH_BOTTOM(P)
 # endif
@@ -378,7 +397,7 @@ END SUBROUTINE BAROPG_INTERVAL
          PATCH_RHO(P,:)=0.0_DP
          CYCLE
        END IF
-       PATCH_Z(P,:)=REAL(ZZ(NODE_ID,1:KBM1),DP)*REAL(D(NODE_ID),DP)+PATCH_TOP(P)
+       PATCH_Z(P,:)=REAL(ZZ(NODE_ID,1:KBM1),DP)*THICKNESS+PATCH_TOP(P)
        IF(PAR) THEN
          PATCH_RHO(P,:)=REAL(REFERENCE_RHO(NODE_ID,1:KBM1),DP)
        ELSE
@@ -582,11 +601,13 @@ END SUBROUTINE BAROPG_INTERVAL
      END DO
    END SUBROUTINE SCALE_PRESSURE_FORCE
 
-   ! Capture current donor density AND physical-z geometry. Between scheduled
-   ! updates it is a fixed function of physical z, not fixed sigma samples.
+   ! Capture current donor density on the rest geometry (REST_COLUMN). Between
+   ! scheduled updates it is a fixed function of rest z, so of sigma: it does
+   ! not follow the free surface.
    SUBROUTINE CAPTURE_LOCAL_REFERENCE(REPLACE_SNAPSHOT)
      LOGICAL, INTENT(IN) :: REPLACE_SNAPSHOT
      INTEGER :: NODE
+     REAL(DP) :: THICKNESS
      IF(ALLOCATED(STORED_REFERENCE%RHO)) THEN
        IF(SIZE(STORED_REFERENCE%RHO,1)/=MT+1 .OR. SIZE(STORED_REFERENCE%RHO,2)/=KBM1 .OR. (STORED_REFERENCE%PAR.NEQV.PAR)) &
          CALL FATAL_ERROR('Stored reference grid or execution mode changed')
@@ -602,25 +623,23 @@ END SUBROUTINE BAROPG_INTERVAL
      ELSE
        STORED_REFERENCE%RHO=RHO1(:,1:KBM1)
      END IF
-     STORED_REFERENCE%TOP=REAL(EL,DP)
+     STORED_REFERENCE%TOP=0.0_DP
      STORED_REFERENCE%BOTTOM=-REAL(H,DP)
-# if defined (ICE_EMBEDDING)
-     STORED_REFERENCE%TOP=STORED_REFERENCE%TOP-REAL(QTHICE,DP)
-# endif
      STORED_REFERENCE%ZD=0.0_DP
      DO NODE=1,MT
+       CALL REST_COLUMN(NODE,STORED_REFERENCE%TOP(NODE),THICKNESS)
 # if defined (WET_DRY)
        IF(WETTING_DRYING_ON .AND. ISWETN(NODE)==0) STORED_REFERENCE%TOP(NODE)=STORED_REFERENCE%BOTTOM(NODE)
 # endif
        IF(STORED_REFERENCE%TOP(NODE)<=STORED_REFERENCE%BOTTOM(NODE)) CYCLE
-       STORED_REFERENCE%ZD(NODE,:)=REAL(ZZ(NODE,1:KBM1),DP)*REAL(D(NODE),DP)
+       STORED_REFERENCE%ZD(NODE,:)=REAL(ZZ(NODE,1:KBM1),DP)*THICKNESS
      END DO
      STORED_REFERENCE%PAR=PAR
      IF(SERIAL .OR. MYID==1) THEN
        IF(USE_INTERVAL_REFERENCE) THEN
-         WRITE(IPT,*) 'BAROPG: interval neighborhood reference captured (physical z)'
+         WRITE(IPT,*) 'BAROPG: interval neighborhood reference captured (rest depths)'
        ELSE
-         WRITE(IPT,*) 'BAROPG: neighborhood reference frozen at first call (physical z)'
+         WRITE(IPT,*) 'BAROPG: neighborhood reference frozen at first call (rest depths)'
        END IF
      END IF
    END SUBROUTINE CAPTURE_LOCAL_REFERENCE
