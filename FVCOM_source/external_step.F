@@ -75,6 +75,7 @@ SUBROUTINE EXTERNAL_STEP
   IMPLICIT NONE
   REAL(SP) :: TMP
   INTEGER :: K, I, J, JN, J1,i1,i2
+  LOGICAL :: FLATHER_OBC_ACTIVE
 
 # if defined (ICE)
     real(SP) :: DUVI,ice_ocnDX,ice_ocnDY
@@ -82,6 +83,7 @@ SUBROUTINE EXTERNAL_STEP
 !------------------------------------------------------------------------------|
 
   if(dbg_set(dbg_sbr)) write(ipt,*) "Start: external_step"
+  FLATHER_OBC_ACTIVE = NESTING_ON .AND. TRIM(NESTING_TYPE)=='4' .AND. NESTING_FLATHER_OBC
  
   !! David for VISIT
   !!=======================================================
@@ -232,6 +234,16 @@ SUBROUTINE EXTERNAL_STEP
 # endif 
      
      
+     ! Flather OBC: parent values for the open-edge flux in EXTEL_EDGE, at the
+     ! time of the state it integrates (stage K uses the state of stage K-1).
+     IF(FLATHER_OBC_ACTIVE) THEN
+        IF(K==1) THEN
+           CALL NEST4_FLATHER_STAGE_NEST(ExtTime + IMDTE * (-1.0_DP))
+        ELSE
+           CALL NEST4_FLATHER_STAGE_NEST(ExtTime + IMDTE * (ALPHA_RK(K-1) - 1.0_DP))
+        END IF
+     END IF
+
 !FREE SURFACE AMPLITUDE UPDATE  --> ELF
      CALL EXTEL_EDGE(K)
 # if defined (MULTIPROCESSOR)
@@ -307,6 +319,9 @@ SUBROUTINE EXTERNAL_STEP
 
 # else
 
+     ! Flather evolves OBC elevation in EXTEL_EDGE. Do not overwrite it with
+     ! legacy elevation conditions or apply ALPHA_RK a second time.
+     IF(.NOT. FLATHER_OBC_ACTIVE) THEN
      ! VALUES FOR THE OPEN BOUNDARY ARE ONLY UPDATED IN THE LOCAL DOMAIN
      ! THE HALO IS NOT SET HERE
 #   if defined (GCN)
@@ -315,17 +330,30 @@ SUBROUTINE EXTERNAL_STEP
      CALL BCOND_GCY(1,K)
 #   endif
  
-     IF(NESTING_ON )THEN
+     IF(NESTING_ON .AND. TRIM(NESTING_TYPE) /= '4')THEN
 # if !defined (ISOMIP)
-        CALL SET_VAR(ExtTime,EL=ELF)  
+        CALL SET_VAR(ExtTime,EL=ELF)
 # endif
      END IF
-     
+
      DO I=1,IBCN(1)
         JN = OBC_LST(1,I)
         J=I_OBC_N(JN)
         ELF(J)=ELRK(J)+ALPHA_RK(K)*(ELF(J)-ELRK(J))
      END DO
+     END IF
+
+     ! Type 4 OBC modes are mutually exclusive.  For the Flather experiment
+     ! leave the RK elevation from FVCOM's continuity equation untouched.
+     IF(NESTING_ON .AND. TRIM(NESTING_TYPE) == '4') THEN
+# if !defined (ISOMIP)
+        IF(NESTING_CHARACTERISTIC_OBC) THEN
+           CALL NEST4_CHAR_STAGE_EL(RKTime)
+        ELSEIF(.NOT. NESTING_FLATHER_OBC) THEN
+           CALL SET_VAR(RKTime,EL=ELF)
+        END IF
+# endif
+     END IF
 # endif
 
      
@@ -373,11 +401,21 @@ SUBROUTINE EXTERNAL_STEP
      CALL BCOND_GCY(2,K)
 # endif
 
+     ! The Flather OBC sets only the open-edge flux (EXTEL_EDGE); the edge
+     ! cells keep FVCOM's own velocity.
+     IF(NESTING_ON .AND. TRIM(NESTING_TYPE)=='4') THEN
+        IF(NESTING_CHARACTERISTIC_OBC) THEN
+           CALL NEST4_CHAR_STAGE_UV
+        END IF
+     END IF
+
 # if defined (PLBC)
          CALL replace_vel_2D
 # endif
 
-     IF(NESTING_ON )THEN
+     ! Type 4 updates the 2-D transport collectively in NEST4_CORRECT_BAROTROPIC
+     ! after external subcycling; do not blend UA and VA separately here.
+     IF(NESTING_ON .AND. TRIM(NESTING_TYPE) /= '4')THEN
 # if !defined (ISOMIP)
        CALL SET_VAR(ExtTime,UA=UAF)
        CALL SET_VAR(ExtTime,VA=VAF)

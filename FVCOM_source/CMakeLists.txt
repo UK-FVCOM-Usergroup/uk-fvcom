@@ -14,6 +14,7 @@ target_sources(fvcom
     mod_bulk.F
     mod_interp.F
     mod_par.F
+    mod_biharmonic_momentum.F
     mod_par_special.F
     mod_ncll.F
     mod_nctools.F
@@ -81,6 +82,7 @@ target_sources(fvcom
     mod_enkf_obs.F
     mod_enkfassim.F
     mod_assim.F
+    mod_nesting_type4.F
     mod_nesting.F
     mod_visit.F
     mod_plbc.F
@@ -433,3 +435,29 @@ foreach(feature
     target_compile_definitions(fvcom PUBLIC ${feature})
   endif()
 endforeach()
+
+# Geopotential temperature/salinity diffusion is independent of nesting type
+# and of the momentum sponge. Keep the legacy operator unless explicitly ON.
+# Evaluate after the existing ENABLE_* options have acquired their defaults.
+option(rotated_diffusion_flux "Use geopotential temperature/salinity diffusion" OFF)
+if(rotated_diffusion_flux)
+  foreach(_rotated_unsupported
+      WET_DRY THIN_DAM ONE_D_MODEL TWO_D_MODEL NH
+      SEMI_IMPLICIT ICESHELF)
+    if(ENABLE_${_rotated_unsupported})
+      message(FATAL_ERROR
+        "rotated_diffusion_flux does not support ENABLE_${_rotated_unsupported}=ON")
+    endif()
+  endforeach()
+  target_sources(fvcom PRIVATE mod_rotated_diffusion.F mod_rotated_tracer.F)
+  target_compile_definitions(fvcom PUBLIC ROTATED_DIFFUSION_FLUX)
+endif()
+
+option(FVCOM_ROTATED_DIFFUSION_LEGACY "Rotate the original nodal tracer stencil" OFF)
+if(FVCOM_ROTATED_DIFFUSION_LEGACY)
+  if(NOT rotated_diffusion_flux)
+    message(FATAL_ERROR "FVCOM_ROTATED_DIFFUSION_LEGACY requires rotated_diffusion_flux=ON")
+  endif()
+  target_sources(fvcom PRIVATE mod_rotated_legacy.F)
+  target_compile_definitions(fvcom PUBLIC ROTATED_DIFFUSION_LEGACY)
+endif()

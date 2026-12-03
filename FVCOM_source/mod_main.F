@@ -438,6 +438,8 @@ MODULE CONTROL
     CHARACTER(LEN=80) HORIZONTAL_MIXING_KIND
     REAL(SP)  HORIZONTAL_MIXING_COEFFICIENT
     REAL(SP)  HORIZONTAL_PRANDTL_NUMBER
+    ! Nominal grid-scale amplitude e-folding time in seconds; zero disables.
+    REAL(SP)  MOMENTUM_BIHARMONIC_TIMESCALE
 
 ! REMOVED HORCON, THIS IS NOW STORED IN THE ARRAYS, NN_HVC AND CC_HVC
 !    REAL(SP) HORCON ! FVCOM NAME
@@ -509,6 +511,7 @@ MODULE CONTROL
          & HORIZONTAL_MIXING_KIND,       &
          & HORIZONTAL_MIXING_COEFFICIENT,&
          & HORIZONTAL_PRANDTL_NUMBER,    & 
+         & MOMENTUM_BIHARMONIC_TIMESCALE, &
          & VERTICAL_MIXING_TYPE,         &
          & VERTICAL_MIXING_COEFFICIENT,  &
          & VERTICAL_PRANDTL_NUMBER,      &
@@ -893,6 +896,18 @@ MODULE CONTROL
          & DEPTH_FILE,                     &
          & CORIOLIS_FILE,                  &
          & SPONGE_FILE
+
+    !-- Optional ROMS-inspired open-boundary viscosity buffer.
+    !-- Independent of NESTING_TYPE and of the legacy SPONGE_FILE.
+    LOGICAL OBC_SPONGE_ON
+    REAL(SP) OBC_SPONGE_VISCOSITY  !! Target kinematic momentum viscosity [m2/s]
+    REAL(SP) OBC_SPONGE_WIDTH      !! Wet-mesh distance from OBC [m]
+    CHARACTER(LEN=80) OBC_SPONGE_PROFILE
+    NAMELIST /NML_OBC_SPONGE/      &
+         & OBC_SPONGE_ON,         &
+         & OBC_SPONGE_VISCOSITY,  &
+         & OBC_SPONGE_WIDTH,      &
+         & OBC_SPONGE_PROFILE
 
     !--Parameters in NameList NML_GROUNDWATER
     LOGICAL GROUNDWATER_ON

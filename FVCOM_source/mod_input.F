@@ -335,6 +335,7 @@ CONTAINS
     HORIZONTAL_MIXING_KIND = "Options:"//TRIM(CNSTNT)//","//TRIM(STTC)
     HORIZONTAL_MIXING_COEFFICIENT =-1.0_SP
     HORIZONTAL_PRANDTL_NUMBER = -1.0_SP
+    MOMENTUM_BIHARMONIC_TIMESCALE = 0.0_SP
 
     VERTICAL_MIXING_TYPE = "'closure' or 'constant'"
     VERTICAL_MIXING_COEFFICIENT = -1.0_SP
@@ -352,7 +353,7 @@ CONTAINS
     SCALAR_POSITIVITY_CONTROL  = .FALSE.
     BAROTROPIC                 = .FALSE. 
 
-    BAROCLINIC_PRESSURE_GRADIENT = "'sigma levels' or 'z coordinates'; select method of calculation"
+    BAROCLINIC_PRESSURE_GRADIENT = "choose sigma levels / z coordinates / neighborhood mean; see method docs"
 
     SEA_WATER_DENSITY_FUNCTION ="'"//TRIM(SW_DENS0)//"','"//TRIM(SW_DENS1)//"', '"&
          &//TRIM(SW_DENS2)//"', or '"//TRIM(SW_DENS3)//"; Select your equation of state (eqs_of_state.F)"
@@ -604,6 +605,12 @@ CONTAINS
 
     HIGH_LATITUDE_WAVE = .FALSE.
 
+    ! Optional OBC viscosity buffer defaults (legacy sponge unchanged).
+    OBC_SPONGE_ON = .FALSE.
+    OBC_SPONGE_VISCOSITY = 0.0_SP
+    OBC_SPONGE_WIDTH = 0.0_SP
+    OBC_SPONGE_PROFILE = 'smoothstep'
+
   END SUBROUTINE NAME_LIST_INITIALIZE
 
 
@@ -625,6 +632,7 @@ CONTAINS
     write(UNIT=IPT,NML=NML_NETCDF_AV)
     write(UNIT=IPT,NML=NML_SURFACE_FORCING)
     write(UNIT=IPT,NML=NML_PHYSICS)
+    write(UNIT=IPT,NML=NML_OBC_SPONGE)
     write(UNIT=IPT,NML=NML_RIVER_TYPE)
     write(UNIT=IPT,NML=NML_RIVER)
 # if defined (PLUME)
@@ -789,6 +797,19 @@ CONTAINS
     if(DBG_SET(dbg_scl)) &
          & write(UNIT=IPT,NML=NML_PHYSICS)
 
+
+    ! Optional namelist: absence means the new buffer remains off.
+    READ(UNIT=NMLUNIT,NML=NML_OBC_SPONGE,IOSTAT=ios)
+    IF(ios > 0) CALL FATAL_ERROR("Invalid NML_OBC_SPONGE in "//TRIM(FNAME))
+    REWIND(NMLUNIT)
+    IF(OBC_SPONGE_ON) THEN
+       IF(.NOT.(OBC_SPONGE_WIDTH > 0.0_SP)) &
+            & CALL FATAL_ERROR("OBC_SPONGE_WIDTH must be positive")
+       IF(.NOT.(OBC_SPONGE_VISCOSITY > 0.0_SP)) &
+            & CALL FATAL_ERROR("OBC_SPONGE_VISCOSITY must be positive")
+       IF(TRIM(OBC_SPONGE_PROFILE) /= 'smoothstep') &
+            & CALL FATAL_ERROR("OBC_SPONGE_PROFILE must be smoothstep")
+    END IF
 
     ! Read Surface Forcing Settings
     READ(UNIT=NMLUNIT, NML=NML_SURFACE_FORCING,IOSTAT=ios)

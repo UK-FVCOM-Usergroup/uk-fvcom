@@ -31,7 +31,13 @@ Module Mod_Nesting
   use mod_utils
   use mod_ncdio
   use mod_par
+  use mod_obcs, only: IOBCN, I_OBC_N, NADJC_OBC, ADJC_OBC, NXOBC, NYOBC
   use sinter
+  use mod_nesting_type4, only: nest4_relax_weight, nest4_relax_shear, &
+       & nest4_project_transport, nest4_transport_target, &
+       & nest4_edge_normal, nest4_characteristic_pair, nest4_match_edge_normals, &
+       & nest4_flather_normal, nest4_ramp_weight, nest4_spatial_profile
+  use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   implicit none
 
   SAVE
@@ -145,6 +151,31 @@ Module Mod_Nesting
 # endif
   
   LOGICAL, PRIVATE :: NEED_INIT_NEST = .TRUE.
+  ! Static type-4 factors indexed by the local nesting maps, separate from
+  ! the legacy type-3 weights interpolated from the forcing time series.
+  REAL(SP), ALLOCATABLE, PRIVATE :: N4_NODE_ALPHA(:), N4_CELL_ALPHA(:)
+  PRIVATE :: NEST4_INIT_WEIGHTS, NEST4_CACHE_PROFILE
+  ! Optional characteristic OBC: geometry is cached after the mesh is set up.
+  LOGICAL, PRIVATE :: N4_CHAR_READY = .FALSE.
+  INTEGER, PRIVATE :: N4_NCELL = 0, N4_NNODE = 0
+  INTEGER, ALLOCATABLE, PRIVATE :: N4_CELLMAP(:),N4_NODEMAP(:),N4_NEDGE(:)
+  INTEGER, ALLOCATABLE, PRIVATE :: N4_CELLIDS(:),N4_NODEIDS(:)
+  INTEGER, ALLOCATABLE, PRIVATE :: N4_N1(:,:),N4_N2(:,:),N4_INNER(:,:)
+  REAL(SP), ALLOCATABLE, PRIVATE :: N4_NX(:,:),N4_NY(:,:),N4_LENGTH(:,:)
+  REAL(SP), ALLOCATABLE, PRIVATE :: N4_UN_TARGET(:,:)
+  REAL(SP), ALLOCATABLE, PRIVATE :: N4_ETA_SUM(:),N4_ETA_LENGTH(:)
+  ! Flather OBC: parent values at the time of the RK stage state, set by
+  ! NEST4_FLATHER_STAGE_NEST before EXTEL_EDGE and used by NEST4_FLATHER_ADD_FLUX.
+  LOGICAL, PRIVATE :: N4_FL_READY = .FALSE.
+  REAL(SP), PRIVATE :: N4_FL_RAMP = 1.0_SP
+  REAL(SP), ALLOCATABLE, PRIVATE :: N4_FL_UN(:,:),N4_FL_ETA(:)
+  ! NESTING_NUDGE_COAST: land cells (one land edge) of the nesting zone, by their
+  ! nesting-grid index, and the unit along-coast tangent of every local cell
+  ! (zero except in those land cells). Set once by NEST4_COAST_INIT.
+  LOGICAL, PRIVATE :: N4_COAST_READY = .FALSE.
+  INTEGER, PRIVATE :: N4_NCOAST = 0
+  INTEGER, ALLOCATABLE, PRIVATE :: N4_COAST_I(:)
+  REAL(SP), ALLOCATABLE, PRIVATE :: N4_TANX(:),N4_TANY(:)
 
   TYPE(TIME) :: INTERVAL_TIME_NCNEST, TIME_INTERVAL
 # if defined (WAVE_CURRENT_INTERACTION)
@@ -159,12 +190,26 @@ Module Mod_Nesting
   !                            values from the NCNEST output of large domain
   !                            FVCOM model plus the Forman tidal analysis 
   !                            elevations and velocities
-  !  3:  RELAXATION NESTING -- The nesting with a relaxation method (an example
-  !                            is to get nesting data from HYCOM)
+  !  3:  RELAXATION NESTING -- Direct per-step state blending (legacy)
+  !  4:  PHYSICAL-TIMESCALE NESTING: hard OBC elevation/T/S,
+  !      interior T/S and shear relaxation, conservative barotropic correction.
+  !      The spatial relaxation factors are computed from the nesting footprint.
   LOGICAL NESTING_ON                   !!TRUE IF OUTPUT RESART FILES
-  CHARACTER(LEN=80) NESTING_TYPE       !!TYPE OF NESTING: 1, 2, 3
+  CHARACTER(LEN=80) NESTING_TYPE       !!TYPE OF NESTING: 1, 2, 3, 4
+  LOGICAL NESTING_CHARACTERISTIC_OBC   !!Experimental type-4 outward-wave OBC
+  LOGICAL NESTING_FLATHER_OBC          !!Experimental type-4 Flather OBC on the open-edge flux
+  LOGICAL NESTING_NUDGE_COAST          !!Type 4: also nudge coastal nodes and land cells in the zone
+  LOGICAL NESTING_RAMP_ON              !!New type-4 ramp, also for hotstart
+  REAL(SP) :: NESTING_RAMP_HOURS       !!Type-4 ramp duration in hours
   INTEGER :: NESTING_BLOCKSIZE         !!SIZE OF DATA BLOCKS IN FILE
   CHARACTER(LEN=80) NESTING_FILE_NAME  !!NAME OF RESTART FILE
+  REAL(SP) :: NESTING_TAU_TS           !!T/S relaxation timescale [seconds]
+  REAL(SP) :: NESTING_TAU_SHEAR        !!3-D shear relaxation timescale [seconds]
+  REAL(SP) :: NESTING_TAU_ETA          !!Barotropic SSH e-folding time [seconds]
+  REAL(SP) :: NESTING_TAU_TRANSPORT    !!Interior transport e-folding time [seconds]
+  REAL(SP) :: NESTING_TAU_TRANSPORT_NORMAL     !!OBC normal transport e-folding time [s]
+  REAL(SP) :: NESTING_TAU_TRANSPORT_TANGENTIAL !!OBC tangential transport e-folding time [s]
+  REAL(SP) :: NESTING_MAX_CORRECTION_SPEED  !!Abort if |delta Q| / depth exceeds threshold [m/s]
 # if defined (FABM)
   LOGICAL FABM_NESTING_ON
 !  LOGICAL FABM_NCNEST_ON
@@ -176,8 +221,20 @@ Module Mod_Nesting
        & FABM_NESTING_ON,    &
 # endif
        & NESTING_TYPE,       &
+       & NESTING_CHARACTERISTIC_OBC, &
+       & NESTING_FLATHER_OBC, &
+       & NESTING_NUDGE_COAST, &
+       & NESTING_RAMP_ON, &
+       & NESTING_RAMP_HOURS, &
        & NESTING_BLOCKSIZE,  &
-       & NESTING_FILE_NAME
+       & NESTING_FILE_NAME,  &
+       & NESTING_TAU_TS,        &
+       & NESTING_TAU_SHEAR,     &
+       & NESTING_TAU_ETA,       &
+       & NESTING_TAU_TRANSPORT, &
+       & NESTING_TAU_TRANSPORT_NORMAL, &
+       & NESTING_TAU_TRANSPORT_TANGENTIAL, &
+       & NESTING_MAX_CORRECTION_SPEED
 
 
   !--Parameters in NameList NML_NCNEST
@@ -238,9 +295,22 @@ CONTAINS
 # if defined (FABM)
     FABM_NESTING_ON = .FALSE.
 # endif
-    NESTING_TYPE = "'1' or '2' or '3'"
+    NESTING_TYPE = "'1' or '2' or '3' or '4'"
+    NESTING_CHARACTERISTIC_OBC = .FALSE.
+    NESTING_FLATHER_OBC = .FALSE.
+    NESTING_NUDGE_COAST = .FALSE.
+    NESTING_RAMP_ON = .FALSE.
+    NESTING_RAMP_HOURS = 24.0_SP
     NESTING_BLOCKSIZE = -1
     NESTING_FILE_NAME = trim(casename)//"_nesting.nc"
+    NESTING_TAU_TS = 43200.0_SP
+    NESTING_TAU_SHEAR = 10800.0_SP
+    NESTING_TAU_ETA = 21600.0_SP
+    NESTING_TAU_TRANSPORT = 7200.0_SP
+    ! -1 means inherit NESTING_TAU_TRANSPORT from the namelist.
+    NESTING_TAU_TRANSPORT_NORMAL = -1.0_SP
+    NESTING_TAU_TRANSPORT_TANGENTIAL = -1.0_SP
+    NESTING_MAX_CORRECTION_SPEED = 5.0_SP
 
     !--Parameters in NameList NML_NCNEST
     NCNEST_ON = .FALSE.
@@ -380,12 +450,71 @@ CONTAINS
 
     ! DO SOME BASIC CHECKING ON THE NESTING NAMELIST
     IF(NESTING_ON) THEN
+       IF(NESTING_RAMP_ON .AND. TRIM(NESTING_TYPE)/='4') &
+            & CALL FATAL_ERROR('NESTING_RAMP_ON REQUIRES NESTING_TYPE=4')
+       IF(NESTING_CHARACTERISTIC_OBC .AND. TRIM(NESTING_TYPE)/='4') &
+            & CALL FATAL_ERROR('CHARACTERISTIC OBC REQUIRES NESTING_TYPE=4')
+       IF(NESTING_FLATHER_OBC .AND. TRIM(NESTING_TYPE)/='4') &
+            & CALL FATAL_ERROR('FLATHER OBC REQUIRES NESTING_TYPE=4')
+       IF(NESTING_CHARACTERISTIC_OBC .AND. NESTING_FLATHER_OBC) &
+            & CALL FATAL_ERROR('TYPE 4: SELECT ONLY ONE BAROTROPIC OBC')
+       IF(NESTING_NUDGE_COAST .AND. TRIM(NESTING_TYPE)/='4') &
+            & CALL FATAL_ERROR('NESTING_NUDGE_COAST REQUIRES NESTING_TYPE=4')
 
        IF( NESTING_BLOCKSIZE < 2) CALL FATAL_ERROR &
             & ("THE NESTING_BLOCKSIZE IS LESS THAN TWO IN THE NESTING NAME LIST")
 
        IF(LEN_TRIM(NESTING_FILE_NAME) == 0 ) CALL FATAL_ERROR &
             & ("THE NESTING FILE NAME IS EMPTY IN THE NAME LIST")
+
+       IF(TRIM(NESTING_TYPE) == '4') THEN
+          IF(NESTING_RAMP_ON) THEN
+             IF(.NOT. IEEE_IS_FINITE(NESTING_RAMP_HOURS) .OR. &
+                  & NESTING_RAMP_HOURS <= 0.0_SP) &
+                  & CALL FATAL_ERROR('TYPE 4: NESTING_RAMP_HOURS MUST BE POSITIVE')
+          END IF
+          IF(NESTING_CHARACTERISTIC_OBC .AND. DBG_SET(DBG_LOG)) &
+               & WRITE(IPT,*) 'TYPE 4: CHARACTERISTIC OBC (EXPERIMENTAL)'
+          IF(NESTING_FLATHER_OBC .AND. DBG_SET(DBG_LOG)) &
+               & WRITE(IPT,*) 'TYPE 4: FLATHER OBC (EXPERIMENTAL)'
+          IF(NESTING_NUDGE_COAST .AND. DBG_SET(DBG_LOG)) &
+               & WRITE(IPT,*) 'TYPE 4: COASTAL NODES AND LAND CELLS NUDGED (EXPERIMENTAL)'
+          IF(NESTING_TAU_TRANSPORT_NORMAL == -1.0_SP) &
+               & NESTING_TAU_TRANSPORT_NORMAL = NESTING_TAU_TRANSPORT
+          IF(NESTING_TAU_TRANSPORT_TANGENTIAL == -1.0_SP) &
+               & NESTING_TAU_TRANSPORT_TANGENTIAL = NESTING_TAU_TRANSPORT
+          IF(.NOT. IEEE_IS_FINITE(NESTING_TAU_TRANSPORT_NORMAL) .OR. &
+               & NESTING_TAU_TRANSPORT_NORMAL <= 0.0_SP) &
+               & CALL FATAL_ERROR('TYPE 4: NESTING_TAU_TRANSPORT_NORMAL MUST BE POSITIVE')
+          IF(.NOT. IEEE_IS_FINITE(NESTING_TAU_TRANSPORT_TANGENTIAL) .OR. &
+               & NESTING_TAU_TRANSPORT_TANGENTIAL <= 0.0_SP) &
+               & CALL FATAL_ERROR('TYPE 4: NESTING_TAU_TRANSPORT_TANGENTIAL MUST BE POSITIVE')
+          IF(.NOT. IEEE_IS_FINITE(NESTING_TAU_TS) .OR. NESTING_TAU_TS <= 0.0_SP) &
+               CALL FATAL_ERROR("TYPE 4: NESTING_TAU_TS MUST BE POSITIVE")
+          IF(.NOT. IEEE_IS_FINITE(NESTING_TAU_SHEAR) .OR. NESTING_TAU_SHEAR <= 0.0_SP) &
+               CALL FATAL_ERROR("TYPE 4: NESTING_TAU_SHEAR MUST BE POSITIVE")
+          IF(.NOT. IEEE_IS_FINITE(NESTING_TAU_ETA) .OR. NESTING_TAU_ETA <= 0.0_SP) &
+               CALL FATAL_ERROR("TYPE 4: NESTING_TAU_ETA MUST BE POSITIVE")
+          IF(.NOT. IEEE_IS_FINITE(NESTING_TAU_TRANSPORT) .OR. NESTING_TAU_TRANSPORT <= 0.0_SP) &
+               CALL FATAL_ERROR("TYPE 4: NESTING_TAU_TRANSPORT MUST BE POSITIVE")
+          IF(.NOT. IEEE_IS_FINITE(NESTING_MAX_CORRECTION_SPEED) .OR. &
+               & NESTING_MAX_CORRECTION_SPEED <= 0.0_SP) &
+               CALL FATAL_ERROR('TYPE 4: NESTING_MAX_CORRECTION_SPEED MUST BE POSITIVE')
+# if defined (SEMI_IMPLICIT) || defined (NH) || defined (WET_DRY) || defined (MEAN_FLOW) || defined (TWO_D_MODEL) || defined (ONE_D_MODEL) || defined (ISOMIP)
+          CALL FATAL_ERROR("TYPE 4: UNSUPPORTED BUILD CONFIGURATION")
+# endif
+# if defined (FABM)
+          IF(FABM_NESTING_ON) CALL FATAL_ERROR("TYPE 4: FABM NESTING NOT SUPPORTED")
+# endif
+          IF(DBG_SET(DBG_LOG)) WRITE(IPT,*) &
+               'TYPE 4: CONSERVATIVE BAROTROPIC PROJECTION (EXPERIMENTAL).'
+# if defined (PLBC)
+          CALL FATAL_ERROR('TYPE 4: PLBC NOT SUPPORTED IN PROJECTION')
+# endif
+# if defined (ICESHELF)
+          CALL FATAL_ERROR('TYPE 4: ICE SHELF NOT VALIDATED')
+# endif
+       END IF
 
     END IF
 
@@ -1605,11 +1734,13 @@ END SUBROUTINE GENMAP_NESTING
        ALLOCATE(D%TIME_BLK(NESTING_BLOCKSIZE),stat=status)
        if(status /= 0) call fatal_error("ALLOC_BLK: can not allocate:TIME_BLK")
 
-       ALLOCATE(D%WCELL_BLK(0:G%NT,NESTING_BLOCKSIZE),stat=status)
-       if(status /= 0) call fatal_error("ALLOC_BLK: can not allocate:WCELL_BLK")
+       IF(TRIM(NESTING_TYPE) == '3') THEN
+          ALLOCATE(D%WCELL_BLK(0:G%NT,NESTING_BLOCKSIZE),stat=status)
+          if(status /= 0) call fatal_error("ALLOC_BLK: can not allocate:WCELL_BLK")
 
-       ALLOCATE(D%WNODE_BLK(0:G%MT,NESTING_BLOCKSIZE),stat=status)
-       if(status /= 0) call fatal_error("ALLOC_BLK: can not allocate:WNODE_BLK")
+          ALLOCATE(D%WNODE_BLK(0:G%MT,NESTING_BLOCKSIZE),stat=status)
+          if(status /= 0) call fatal_error("ALLOC_BLK: can not allocate:WNODE_BLK")
+       END IF
 
        MEMCNT = MEMCNT + G%NT * (2 + 2*KB_L)* NDB * NESTING_BLOCKSIZE &
             & +  G%MT * (1 + KB + 2*KB_L)* NDB * NESTING_BLOCKSIZE
@@ -1844,22 +1975,21 @@ END SUBROUTINE GENMAP_NESTING
        END IF
 # endif
 
-! songhu
-       IF(TRIM(NESTING_TYPE) == '3')THEN 
-       
-       VAR => FIND_VAR(NESTING_FILE,"weight_cell",FOUND)
-       IF(.not. FOUND) CALL FATAL_ERROR &
-            & ("IN NESTING FILE OBJECT NO 'weight_cell' FOUND?")
-       CALL NC_CONNECT_PVAR(VAR, NESTING_DATA%WCELL_BLK)
-       CALL NC_READ_VAR(VAR,STKRNG=NESTING_DATA%RNG)
-       VAR_WCELL => VAR
-       VAR => FIND_VAR(NESTING_FILE,"weight_node",FOUND)
-       IF(.not. FOUND) CALL FATAL_ERROR &
-            & ("IN NESTING FILE OBJECT NO 'weight_node' FOUND?")
-       CALL NC_CONNECT_PVAR(VAR, NESTING_DATA%WNODE_BLK)
-       CALL NC_READ_VAR(VAR,STKRNG=NESTING_DATA%RNG)
-       VAR_WNODE => VAR
-       
+       IF(TRIM(NESTING_TYPE) == '3') THEN
+          VAR => FIND_VAR(NESTING_FILE,"weight_cell",FOUND)
+          IF(.not. FOUND) CALL FATAL_ERROR &
+               & ("IN NESTING FILE OBJECT NO 'weight_cell' FOUND?")
+          CALL NC_CONNECT_PVAR(VAR, NESTING_DATA%WCELL_BLK)
+          CALL NC_READ_VAR(VAR,STKRNG=NESTING_DATA%RNG)
+          VAR_WCELL => VAR
+          VAR => FIND_VAR(NESTING_FILE,"weight_node",FOUND)
+          IF(.not. FOUND) CALL FATAL_ERROR &
+               & ("IN NESTING FILE OBJECT NO 'weight_node' FOUND?")
+          CALL NC_CONNECT_PVAR(VAR, NESTING_DATA%WNODE_BLK)
+          CALL NC_READ_VAR(VAR,STKRNG=NESTING_DATA%RNG)
+          VAR_WNODE => VAR
+       ELSE IF(TRIM(NESTING_TYPE) == '4') THEN
+          CALL NEST4_INIT_WEIGHTS
        END IF
 
        ALLOCATE(INT_PNT(NESTING_BLOCKSIZE))
@@ -1884,6 +2014,105 @@ END SUBROUTINE GENMAP_NESTING
 
 
   END Subroutine SETUP_NEST
+
+  SUBROUTINE NEST4_INIT_WEIGHTS
+    IMPLICIT NONE
+    TYPE(GRID), POINTER :: G
+    INTEGER, ALLOCATABLE :: NODE_INDEX(:), CELL_INDEX(:), OPEN_NODE(:), TOPOLOGY(:,:)
+    INTEGER :: I,J,K,E,V,NEIGHBOR,NNEIGHBORS,F
+
+    G=>NESTING_GRID
+    ALLOCATE(NODE_INDEX(0:MT), CELL_INDEX(0:NT), OPEN_NODE(0:MT))
+    NODE_INDEX=0; CELL_INDEX=0; OPEN_NODE=0
+    DO I=1,G%MT
+       J=G%NLID_X(I)
+       IF(J<=M) NODE_INDEX(J)=G%NGID_X(I)
+    END DO
+    DO I=1,G%NT
+       J=G%ELID_X(I)
+       IF(J<=N) CELL_INDEX(J)=G%EGID_X(I)
+    END DO
+    OPEN_NODE(1:M)=MERGE(1,0,ISONB(1:M)==2)
+# if defined (MULTIPROCESSOR)
+    IF(PAR) THEN
+       ! Use owner values in the halos so the partition boundary cannot
+       ! be mistaken for the edge of the nesting zone or hide an OBC vertex.
+       CALL AEXCHANGE(NC,MYID,NPROCS,NODE_INDEX,OPEN_NODE)
+       CALL AEXCHANGE(EC,MYID,NPROCS,CELL_INDEX)
+    END IF
+# endif
+
+    ! Only owned points contribute topology, indexed by forcing-file IDs.
+    ! The first two entries mark the OBC and interior seeds. The remaining
+    ! entries are neighbors within the zone, with zero for unused entries.
+    ALLOCATE(TOPOLOGY(2+SIZE(NBSN,2),G%MGL))
+    TOPOLOGY=0
+    DO I=1,G%MT
+       J=G%NLID_X(I)
+       IF(J>M) CYCLE
+       F=G%NGID_X(I)
+       TOPOLOGY(1,F)=OPEN_NODE(J)
+       NNEIGHBORS=0
+       DO E=1,NTVE(J)
+          K=NBVE(J,E)
+          IF(CELL_INDEX(K)==0) THEN
+             ! This node touches a real, non-nested cell. A land edge has
+             ! no cell across it and therefore cannot seed the inner taper.
+             TOPOLOGY(2,F)=1
+             CYCLE
+          END IF
+          DO V=1,3
+             NEIGHBOR=NODE_INDEX(NV(K,V))
+             IF(NEIGHBOR==0 .OR. NEIGHBOR==F) CYCLE
+             IF(ANY(TOPOLOGY(3:2+NNEIGHBORS,F)==NEIGHBOR)) CYCLE
+             NNEIGHBORS=NNEIGHBORS+1
+             TOPOLOGY(2+NNEIGHBORS,F)=NEIGHBOR
+          END DO
+       END DO
+    END DO
+    CALL NEST4_CACHE_PROFILE(TOPOLOGY,G%NGID_X,N4_NODE_ALPHA)
+    DEALLOCATE(TOPOLOGY)
+
+    ALLOCATE(TOPOLOGY(5,G%NGL))
+    TOPOLOGY=0
+    DO I=1,G%NT
+       J=G%ELID_X(I)
+       IF(J>N) CYCLE
+       F=G%EGID_X(I)
+       ! Cells touching even one open node get the full factor. Beyond
+       ! that band, cell rows are connected across shared triangle edges.
+       TOPOLOGY(1,F)=MAXVAL(OPEN_NODE(NV(J,1:3)))
+       DO E=1,3
+          K=NBE(J,E)
+          IF(K==0) CYCLE
+          TOPOLOGY(2+E,F)=CELL_INDEX(K)
+          IF(CELL_INDEX(K)==0) TOPOLOGY(2,F)=1
+       END DO
+    END DO
+    CALL NEST4_CACHE_PROFILE(TOPOLOGY,G%EGID_X,N4_CELL_ALPHA)
+  END SUBROUTINE NEST4_INIT_WEIGHTS
+
+  SUBROUTINE NEST4_CACHE_PROFILE(TOPOLOGY,FILE_IDS,ALPHA)
+    IMPLICIT NONE
+    INTEGER, CONTIGUOUS, INTENT(INOUT) :: TOPOLOGY(:,:)
+    INTEGER, INTENT(IN) :: FILE_IDS(0:)
+    REAL(SP), ALLOCATABLE, INTENT(OUT) :: ALPHA(:)
+    REAL(SP), ALLOCATABLE :: GLOBAL_ALPHA(:)
+# if defined (MULTIPROCESSOR)
+    INTEGER :: IERR
+
+    ! Walk the complete zone on every compute rank. The same pair of row
+    ! distances then defines a point's factor on its owner and in its halos.
+    IF(PAR) CALL MPI_ALLREDUCE(MPI_IN_PLACE,TOPOLOGY,SIZE(TOPOLOGY), &
+         & MPI_INTEGER,MPI_MAX,MPI_FVCOM_GROUP,IERR)
+# endif
+    ALLOCATE(GLOBAL_ALPHA(SIZE(TOPOLOGY,2)))
+    CALL NEST4_SPATIAL_PROFILE(TOPOLOGY(3:,:),TOPOLOGY(1,:)==1, &
+         & TOPOLOGY(2,:)==1,GLOBAL_ALPHA)
+    ALLOCATE(ALPHA(0:UBOUND(FILE_IDS,1)))
+    ALPHA(0)=0.0_SP
+    ALPHA(1:)=GLOBAL_ALPHA(FILE_IDS(1:))
+  END SUBROUTINE NEST4_CACHE_PROFILE
   !==================================================================================!
   !
   !==================================================================================!
@@ -2840,6 +3069,8 @@ END SUBROUTINE GENMAP_NESTING
     REAL(SP), DIMENSION(KBM1)   :: VARZ    !Variable in standary Z levels 
     REAL(SP), DIMENSION(KBM1_L)  :: ZM      !Depth (m) in every sigma levels for giving node
     REAL(SP), DIMENSION(KBM1_L)  :: VARS    !Variable AT SIGMA LEVELS
+    REAL(SP), DIMENSION(KBM1)    :: NEST4_SHEAR_NEW
+    REAL(SP)                    :: NEST4_W, NEST4_R
 
  
     REAL(DP)     :: denom, numer
@@ -2883,6 +3114,8 @@ END SUBROUTINE GENMAP_NESTING
     ! TAKE THE RATIO IN DOUBLE PRECISION AND CONVERT IF MODEL IS NOT DOUBLE
     NEXT_W = NUMER/DENOM
     PREV_W = 1.0_DP - NEXT_W
+    NEST4_R = 1.0_SP
+    IF(TRIM(NESTING_TYPE) == '4') NEST4_R = NEST4_RAMP_FACTOR(NOW)
 
     IF(DBG_SET(DBG_SBRIO))THEN
        write(ipt,*) "========== NESTING SET_VAR_2D ==================="
@@ -2895,6 +3128,12 @@ END SUBROUTINE GENMAP_NESTING
 
 !!$    ! GET THE DATA
 !!$    DAT = NEXT_W * BLK_DAT(:,:,NEXT_I) + PREV_W * BLK_DAT(:,:,PREV_I)
+
+    ! Type 4 treats the 2-D velocity components together in the conservative
+    ! barotropic correction, not through independent legacy SET_VAR blending.
+    IF(TRIM(NESTING_TYPE) == '4') THEN
+       IF(PRESENT(UA) .OR. PRESENT(VA)) RETURN
+    END IF
 
     IF(PRESENT(UA)) THEN
        UA_NEST =  NESTING_DATA%UA_BLK(:,PREV) * PREV_W +&
@@ -2935,7 +3174,14 @@ END SUBROUTINE GENMAP_NESTING
     
        DO I = 1, NESTING_GRID%MT
          I_TMP = NESTING_GRID%NLID_X(I)
-         EL(I_TMP) =  EL_NEST(I) * WNODE_NEST(I) + EL(I_TMP) * (1_SP - WNODE_NEST(I)) 
+         IF(TRIM(NESTING_TYPE) == '4') THEN
+            ! Clamp OBC elevation after RK-stage scaling; interior elevation
+            ! is relaxed together with transport in NEST4_CORRECT_BAROTROPIC.
+            IF(ISONB(I_TMP) == 2) &
+                 & EL(I_TMP) = NEST4_R*EL_NEST(I) + (1.0_SP-NEST4_R)*EL(I_TMP)
+         ELSE
+            EL(I_TMP) = EL_NEST(I) * WNODE_NEST(I) + EL(I_TMP) * (1_SP - WNODE_NEST(I))
+         END IF
        END DO
 
     ELSEIF(PRESENT(U)) THEN
@@ -2943,8 +3189,9 @@ END SUBROUTINE GENMAP_NESTING
                 & NESTING_DATA%U_BLK(:,:,NEXT) * NEXT_W
 		
        WCELL_NEST = 1.0_SP
-       IF(TRIM(NESTING_TYPE) == '3') WCELL_NEST =  NESTING_DATA%WCELL_BLK(:,PREV) * PREV_W +&
-                & NESTING_DATA%WCELL_BLK(:,NEXT) * NEXT_W
+       IF(TRIM(NESTING_TYPE) == '3') &
+            WCELL_NEST = NESTING_DATA%WCELL_BLK(:,PREV) * PREV_W + &
+            & NESTING_DATA%WCELL_BLK(:,NEXT) * NEXT_W
 
        DO I = 1, NESTING_GRID%NT
          I_TMP = NESTING_GRID%ELID_X(I)
@@ -2953,7 +3200,15 @@ END SUBROUTINE GENMAP_NESTING
          VARS(1:KBM1_L) = U_NEST_L(I,1:KBM1_L)
          VARZ(1:KBM1) = U_NEST(I,1:KBM1)
          CALL SINTER_EXTRP_NONE(ZM,VARS,PHY_Z,VARZ,KBM1_L,KBM1)
-         U(I_TMP,1:KBM1) =  VARZ(1:KBM1) * WCELL_NEST(I) + U(I_TMP,1:KBM1) * (1_SP -  WCELL_NEST(I))
+         IF(TRIM(NESTING_TYPE) == '4') THEN
+            NEST4_W = NEST4_R*NEST4_CELL_WEIGHT(I,DTI,NESTING_TAU_SHEAR)
+            CALL NEST4_RELAX_SHEAR(U(I_TMP,1:KBM1),VARZ(1:KBM1), &
+                 & DZ1(I_TMP,1:KBM1),NEST4_W,NEST4_SHEAR_NEW)
+            U(I_TMP,1:KBM1) = NEST4_SHEAR_NEW
+         ELSE
+            U(I_TMP,1:KBM1) = VARZ(1:KBM1) * WCELL_NEST(I) &
+                 & + U(I_TMP,1:KBM1) * (1_SP - WCELL_NEST(I))
+         END IF
 !         CALL SINTER_EXTRP_NONE(ZZ1_L(I,1:KBM1_L),U_NEST_L(I,1:KBM1_L),ZZ1(I_TMP,1:KBM1),U_NEST(I,1:KBM1),KBM1_L,KBM1)
 !         U(I_TMP,:) =  U_NEST(I,:) * WCELL_NEST(I) + U(I_TMP,:) * (1_SP -  WCELL_NEST(I))
        END DO
@@ -2963,8 +3218,9 @@ END SUBROUTINE GENMAP_NESTING
                 & NESTING_DATA%V_BLK(:,:,NEXT) * NEXT_W
 
        WCELL_NEST = 1.0_SP
-       IF(TRIM(NESTING_TYPE) == '3') WCELL_NEST =  NESTING_DATA%WCELL_BLK(:,PREV) * PREV_W +&
-                & NESTING_DATA%WCELL_BLK(:,NEXT) * NEXT_W
+       IF(TRIM(NESTING_TYPE) == '3') &
+            WCELL_NEST = NESTING_DATA%WCELL_BLK(:,PREV) * PREV_W + &
+            & NESTING_DATA%WCELL_BLK(:,NEXT) * NEXT_W
 
        DO I = 1, NESTING_GRID%NT
          I_TMP = NESTING_GRID%ELID_X(I)
@@ -2973,7 +3229,15 @@ END SUBROUTINE GENMAP_NESTING
          VARS(1:KBM1_L) = V_NEST_L(I,1:KBM1_L)
          VARZ(1:KBM1) = V_NEST(I,1:KBM1)
          CALL SINTER_EXTRP_NONE(ZM,VARS,PHY_Z,VARZ,KBM1_L,KBM1)
-         V(I_TMP,1:KBM1) =  VARZ(1:KBM1) * WCELL_NEST(I) + V(I_TMP,1:KBM1) * (1_SP -  WCELL_NEST(I))
+         IF(TRIM(NESTING_TYPE) == '4') THEN
+            NEST4_W = NEST4_R*NEST4_CELL_WEIGHT(I,DTI,NESTING_TAU_SHEAR)
+            CALL NEST4_RELAX_SHEAR(V(I_TMP,1:KBM1),VARZ(1:KBM1), &
+                 & DZ1(I_TMP,1:KBM1),NEST4_W,NEST4_SHEAR_NEW)
+            V(I_TMP,1:KBM1) = NEST4_SHEAR_NEW
+         ELSE
+            V(I_TMP,1:KBM1) = VARZ(1:KBM1) * WCELL_NEST(I) &
+                 & + V(I_TMP,1:KBM1) * (1_SP - WCELL_NEST(I))
+         END IF
 !         CALL SINTER_EXTRP_NONE(ZZ1_L(I,1:KBM1_L),V_NEST_L(I,1:KBM1_L),ZZ1(I_TMP,1:KBM1),V_NEST(I,1:KBM1),KBM1_L,KBM1)
 !         V(I_TMP,:) =  V_NEST(I,:)  * WCELL_NEST(I) + V(I_TMP,:) * (1_SP -  WCELL_NEST(I))
        END DO
@@ -2983,8 +3247,9 @@ END SUBROUTINE GENMAP_NESTING
                 & NESTING_DATA%S1_BLK(:,:,NEXT) * NEXT_W
 
        WNODE_NEST = 1.0_SP
-       IF(TRIM(NESTING_TYPE) == '3') WNODE_NEST =  NESTING_DATA%WNODE_BLK(:,PREV) * PREV_W +&
-                & NESTING_DATA%WNODE_BLK(:,NEXT) * NEXT_W
+       IF(TRIM(NESTING_TYPE) == '3') &
+            WNODE_NEST = NESTING_DATA%WNODE_BLK(:,PREV) * PREV_W + &
+            & NESTING_DATA%WNODE_BLK(:,NEXT) * NEXT_W
 
        DO I = 1, NESTING_GRID%MT
          I_TMP = NESTING_GRID%NLID_X(I)
@@ -2993,7 +3258,14 @@ END SUBROUTINE GENMAP_NESTING
          VARS(1:KBM1_L) = S1_NEST_L(I,1:KBM1_L)
          VARZ(1:KBM1) = S1_NEST(I,1:KBM1)
          CALL SINTER_EXTRP_NONE(ZM,VARS,PHY_Z,VARZ,KBM1_L,KBM1)
-         S1(I_TMP,1:KBM1) =  VARZ(1:KBM1) * WNODE_NEST(I) + S1(I_TMP,1:KBM1) * (1_SP -  WNODE_NEST(I))
+         IF(TRIM(NESTING_TYPE) == '4') THEN
+            NEST4_W = NEST4_R*NEST4_NODE_WEIGHT(I,DTI,NESTING_TAU_TS)
+            S1(I_TMP,1:KBM1) = VARZ(1:KBM1)*NEST4_W &
+                 & + S1(I_TMP,1:KBM1)*(1.0_SP-NEST4_W)
+         ELSE
+            S1(I_TMP,1:KBM1) = VARZ(1:KBM1)*WNODE_NEST(I) &
+                 & + S1(I_TMP,1:KBM1)*(1.0_SP-WNODE_NEST(I))
+         END IF
 !         CALL SINTER_EXTRP_NONE(ZZ_L(I,1:KBM1_L),S1_NEST_L(I,1:KBM1_L),ZZ(I_TMP,1:KBM1),S1_NEST(I,1:KBM1),KBM1_L,KBM1)
 !         S1(I_TMP,:) =  S1_NEST(I,:) * WNODE_NEST(I) + S1(I_TMP,:) * (1_SP - WNODE_NEST(I))
        END DO
@@ -3003,8 +3275,9 @@ END SUBROUTINE GENMAP_NESTING
                 & NESTING_DATA%T1_BLK(:,:,NEXT) * NEXT_W
 
        WNODE_NEST = 1.0_SP
-       IF(TRIM(NESTING_TYPE) == '3') WNODE_NEST =  NESTING_DATA%WNODE_BLK(:,PREV) * PREV_W +&
-                & NESTING_DATA%WNODE_BLK(:,NEXT) * NEXT_W
+       IF(TRIM(NESTING_TYPE) == '3') &
+            WNODE_NEST = NESTING_DATA%WNODE_BLK(:,PREV) * PREV_W + &
+            & NESTING_DATA%WNODE_BLK(:,NEXT) * NEXT_W
 
        DO I = 1, NESTING_GRID%MT
          I_TMP = NESTING_GRID%NLID_X(I)
@@ -3013,7 +3286,14 @@ END SUBROUTINE GENMAP_NESTING
          VARS(1:KBM1_L) = T1_NEST_L(I,1:KBM1_L)
          VARZ(1:KBM1) = T1_NEST(I,1:KBM1)
          CALL SINTER_EXTRP_NONE(ZM,VARS,PHY_Z,VARZ,KBM1_L,KBM1)
-         T1(I_TMP,1:KBM1) =  VARZ(1:KBM1) * WNODE_NEST(I) + T1(I_TMP,1:KBM1) * (1_SP -  WNODE_NEST(I))
+         IF(TRIM(NESTING_TYPE) == '4') THEN
+            NEST4_W = NEST4_R*NEST4_NODE_WEIGHT(I,DTI,NESTING_TAU_TS)
+            T1(I_TMP,1:KBM1) = VARZ(1:KBM1)*NEST4_W &
+                 & + T1(I_TMP,1:KBM1)*(1.0_SP-NEST4_W)
+         ELSE
+            T1(I_TMP,1:KBM1) = VARZ(1:KBM1)*WNODE_NEST(I) &
+                 & + T1(I_TMP,1:KBM1)*(1.0_SP-WNODE_NEST(I))
+         END IF
 !         CALL SINTER_EXTRP_NONE(ZZ_L(I,1:KBM1_L),T1_NEST_L(I,1:KBM1_L),ZZ(I_TMP,1:KBM1),T1_NEST(I,1:KBM1),KBM1_L,KBM1)
 !         T1(I_TMP,:) =  T1_NEST(I,:) * WNODE_NEST(I) + T1(I_TMP,:) * (1_SP - WNODE_NEST(I))
        END DO
@@ -3122,6 +3402,707 @@ END SUBROUTINE GENMAP_NESTING
     
   END SUBROUTINE SET_VAR
 
+  ! Independent of IRAMP. RUNFILE_StartTime is reset by SETUP_TIME for
+  ! every hotstart; disable NESTING_RAMP_ON explicitly after spin-up.
+  REAL(SP) FUNCTION NEST4_RAMP_FACTOR(NOW) RESULT(W)
+    IMPLICIT NONE
+    TYPE(TIME), INTENT(IN) :: NOW
+    REAL(DP) :: ELAPSED_SECONDS
+    W=1.0_SP
+    IF(.NOT. NESTING_RAMP_ON) RETURN
+    ELAPSED_SECONDS=SECONDS(NOW-RUNFILE_StartTime)
+    W=NEST4_RAMP_WEIGHT(ELAPSED_SECONDS,NESTING_RAMP_HOURS)
+  END FUNCTION NEST4_RAMP_FACTOR
+
+  REAL(SP) FUNCTION NEST4_NODE_WEIGHT(I,DT,TAU) RESULT(W)
+    IMPLICIT NONE
+    INTEGER, INTENT(IN) :: I
+    REAL(SP), INTENT(IN) :: DT,TAU
+    INTEGER :: J
+    J = NESTING_GRID%NLID_X(I)
+    ! Land and OBC have different priorities: no nudging at land nodes;
+    ! hard clamping at OBC nodes, regardless of alpha.
+    ! NESTING_NUDGE_COAST: land (coastal) nodes are relaxed like zone nodes.
+    IF(ISONB(J) == 1 .AND. .NOT. NESTING_NUDGE_COAST) THEN
+       W = 0.0_SP
+    ELSE
+       W = NEST4_RELAX_WEIGHT(N4_NODE_ALPHA(I),DT,TAU,ISONB(J) == 2)
+    END IF
+  END FUNCTION NEST4_NODE_WEIGHT
+
+  REAL(SP) FUNCTION NEST4_CELL_WEIGHT(I,DT,TAU) RESULT(W)
+    IMPLICIT NONE
+    INTEGER, INTENT(IN) :: I
+    REAL(SP), INTENT(IN) :: DT,TAU
+    INTEGER :: J
+    J = NESTING_GRID%ELID_X(I)
+    ! Never destroy the no-normal-flow land boundary projection.
+    IF(ISBCE(J) == 1 .OR. ISBCE(J) == 3) THEN
+       W = 0.0_SP
+    ELSE
+       W = NEST4_RELAX_WEIGHT(N4_CELL_ALPHA(I),DT,TAU,ISBCE(J) == 2)
+    END IF
+  END FUNCTION NEST4_CELL_WEIGHT
+
+  ! First-use initialization: cache actual OBC edge geometry, not nodal normals.
+  ! NBE(J,E)==0 marks a mesh-exterior edge opposite vertex E. Check BOTH
+  ! endpoints are OBC nodes to exclude land edges and MPI partition edges.
+  SUBROUTINE NEST4_CHAR_INIT
+# if defined (SPHERICAL)
+    USE MOD_SPHERICAL, ONLY : ARCX, ARCY
+# endif
+    IMPLICIT NONE
+    INTEGER :: I,J,E,N1,N2,NE
+    REAL(DP) :: DX,DY,IX,IY
+    IF(N4_CHAR_READY) RETURN
+    ALLOCATE(N4_CELLMAP(0:NT),N4_NODEMAP(0:MT),N4_NEDGE(0:NT), &
+         & N4_CELLIDS(NT),N4_NODEIDS(MT), &
+         & N4_N1(0:NT,2),N4_N2(0:NT,2),N4_INNER(0:NT,2), &
+         & N4_NX(0:NT,2),N4_NY(0:NT,2),N4_LENGTH(0:NT,2), &
+         & N4_UN_TARGET(0:NT,2),N4_ETA_SUM(0:MT),N4_ETA_LENGTH(0:MT), &
+         & N4_FL_UN(0:NT,2),N4_FL_ETA(0:MT))
+    N4_CELLMAP=0; N4_NODEMAP=0; N4_NEDGE=0
+    N4_N1=0; N4_N2=0; N4_INNER=0
+    N4_NX=0.0_SP; N4_NY=0.0_SP; N4_LENGTH=0.0_SP
+    N4_UN_TARGET=0.0_SP
+    N4_FL_UN=0.0_SP; N4_FL_ETA=0.0_SP
+    N4_ETA_SUM=0.0_SP; N4_ETA_LENGTH=0.0_SP
+    N4_NCELL=0; N4_NNODE=0
+    DO I=1,NESTING_GRID%MT
+       J=NESTING_GRID%NLID_X(I)
+       N4_NODEMAP(J)=I
+    END DO
+    DO I=1,NESTING_GRID%NT
+       J=NESTING_GRID%ELID_X(I)
+       N4_CELLMAP(J)=I
+    END DO
+    DO J=1,NT
+       IF(ISBCE(J)/=2) CYCLE
+       IF(N4_CELLMAP(J)==0) &
+            & CALL FATAL_ERROR('TYPE 4 CHAR: OBC CELL MISSING FROM NESTING GRID')
+       DO E=1,3
+          IF(NBE(J,E)/=0) CYCLE
+          N1=NV(J,MOD(E,3)+1)
+          N2=NV(J,MOD(E+1,3)+1)
+          IF(ISONB(N1)/=2 .OR. ISONB(N2)/=2) CYCLE
+          NE=N4_NEDGE(J)+1
+          IF(NE>2) CALL FATAL_ERROR('TYPE 4 CHAR: THREE OPEN EDGES IN ONE CELL')
+          IF(N4_NODEMAP(N1)==0 .OR. N4_NODEMAP(N2)==0) &
+               & CALL FATAL_ERROR('TYPE 4 CHAR: OBC NODE MISSING FROM NESTING GRID')
+          N4_NEDGE(J)=NE
+          N4_N1(J,NE)=N1
+          N4_N2(J,NE)=N2
+          N4_INNER(J,NE)=NV(J,E)
+# if defined (SPHERICAL)
+          CALL ARCX(REAL(VX(N1),DP),REAL(VY(N1),DP), &
+               & REAL(VX(N2),DP),REAL(VY(N2),DP),DX)
+          CALL ARCY(REAL(VX(N1),DP),REAL(VY(N1),DP), &
+               & REAL(VX(N2),DP),REAL(VY(N2),DP),DY)
+          CALL ARCX(REAL(VX(N1),DP),REAL(VY(N1),DP), &
+               & REAL(XC(J),DP),REAL(YC(J),DP),IX)
+          CALL ARCY(REAL(VX(N1),DP),REAL(VY(N1),DP), &
+               & REAL(XC(J),DP),REAL(YC(J),DP),IY)
+# else
+          DX=REAL(VX(N2),DP)-REAL(VX(N1),DP)
+          DY=REAL(VY(N2),DP)-REAL(VY(N1),DP)
+          IX=REAL(XC(J),DP)-REAL(VX(N1),DP)
+          IY=REAL(YC(J),DP)-REAL(VY(N1),DP)
+# endif
+          CALL NEST4_EDGE_NORMAL(REAL(DX,SP),REAL(DY,SP),REAL(IX,SP), &
+               & REAL(IY,SP),N4_NX(J,NE),N4_NY(J,NE),N4_LENGTH(J,NE))
+          IF(N4_LENGTH(J,NE)<=0.0_SP .OR. &
+               & .NOT. IEEE_IS_FINITE(N4_LENGTH(J,NE))) &
+               & CALL FATAL_ERROR('TYPE 4 CHAR: DEGENERATE OPEN EDGE')
+          IF(N4_ETA_LENGTH(N1)==0.0_SP) THEN
+             N4_NNODE=N4_NNODE+1
+             N4_NODEIDS(N4_NNODE)=N1
+          END IF
+          IF(N4_ETA_LENGTH(N2)==0.0_SP) THEN
+             N4_NNODE=N4_NNODE+1
+             N4_NODEIDS(N4_NNODE)=N2
+          END IF
+          N4_ETA_LENGTH(N1)=N4_ETA_LENGTH(N1)+N4_LENGTH(J,NE)
+          N4_ETA_LENGTH(N2)=N4_ETA_LENGTH(N2)+N4_LENGTH(J,NE)
+       END DO
+       IF(N4_NEDGE(J)==0) CALL FATAL_ERROR('TYPE 4 CHAR: OBC CELL HAS NO OPEN EDGE')
+       N4_NCELL=N4_NCELL+1
+       N4_CELLIDS(N4_NCELL)=J
+    END DO
+    DO I=1,IOBCN
+       J=I_OBC_N(I)
+       IF(N4_ETA_LENGTH(J)<=0.0_SP) &
+            & CALL FATAL_ERROR('TYPE 4 CHAR: LOCAL OBC NODE HAS NO OPEN EDGE')
+    END DO
+    N4_CHAR_READY=.TRUE.
+  END SUBROUTINE NEST4_CHAR_INIT
+
+  ! Called after the RK elevation boundary scaling, before N2E2D/FLUX_OBN.
+  ! Incoming characteristic comes from time-interpolated parent data;
+  ! outgoing characteristic is estimated from the adjacent FVCOM cell and
+  ! its interior vertex (ELRK1 fallback at a two-edge corner).
+  SUBROUTINE NEST4_CHAR_STAGE_EL(NOW)
+    IMPLICIT NONE
+    TYPE(TIME), INTENT(IN) :: NOW
+    INTEGER :: I,J,E,N1,N2,K,PREV,NEXT,IDX,STEP,IC
+    REAL(DP) :: NUMER,DENOM,PW,NW
+    REAL(SP) :: ETA_EXT,ETA_INT,U_EXT,U_INT,DEPTH,G,ETA_BC,UN_BC,L,R_NEST
+    CALL NEST4_CHAR_INIT
+    IF(NESTING_DATA%TIME_BLK(1)>NOW .OR. &
+         & NESTING_DATA%TIME_BLK(NESTING_DATA%NBLK)<NOW) CALL UPDATE_BLOCK(NOW)
+    DO STEP=2,NESTING_DATA%NBLK
+       IF(NOW<=NESTING_DATA%TIME_BLK(STEP)) EXIT
+    END DO
+    STEP=MIN(STEP,NESTING_DATA%NBLK)
+    PREV=STEP-1; NEXT=STEP
+    NUMER=SECONDS(NOW-NESTING_DATA%TIME_BLK(PREV))
+    DENOM=SECONDS(NESTING_DATA%TIME_BLK(NEXT)-NESTING_DATA%TIME_BLK(PREV))
+    IF(DENOM<=0.0_DP .OR. NUMER<0.0_DP .OR. NUMER>DENOM) &
+         & CALL FATAL_ERROR('TYPE 4 CHAR: INVALID PARENT TIME BRACKET')
+    NW=NUMER/DENOM; PW=1.0_DP-NW
+    R_NEST=NEST4_RAMP_FACTOR(NOW)
+    EL_NEST=NESTING_DATA%EL_BLK(:,PREV)*PW+NESTING_DATA%EL_BLK(:,NEXT)*NW
+    UA_NEST=NESTING_DATA%UA_BLK(:,PREV)*PW+NESTING_DATA%UA_BLK(:,NEXT)*NW
+    VA_NEST=NESTING_DATA%VA_BLK(:,PREV)*PW+NESTING_DATA%VA_BLK(:,NEXT)*NW
+    DO I=1,N4_NNODE
+       N4_ETA_SUM(N4_NODEIDS(I))=0.0_SP
+    END DO
+    DO IC=1,N4_NCELL
+       J=N4_CELLIDS(IC)
+       IDX=N4_CELLMAP(J)
+       DO E=1,N4_NEDGE(J)
+          N1=N4_N1(J,E); N2=N4_N2(J,E)
+          ETA_EXT=0.5_SP*(EL_NEST(N4_NODEMAP(N1))+EL_NEST(N4_NODEMAP(N2)))
+          U_EXT=UA_NEST(IDX)*N4_NX(J,E)+VA_NEST(IDX)*N4_NY(J,E)
+          U_INT=UA(J)*N4_NX(J,E)+VA(J)*N4_NY(J,E)
+          K=N4_INNER(J,E)
+          IF(ISONB(K)==2) THEN
+             ETA_INT=ELRK1(J)
+          ELSE
+             ETA_INT=ELF(K)
+          END IF
+          ! Ramp the incoming characteristic, leaving the outgoing wave intact.
+          U_EXT=U_INT+R_NEST*(U_EXT-U_INT)
+          ETA_EXT=ETA_INT+R_NEST*(ETA_EXT-ETA_INT)
+          DEPTH=0.5_SP*(H(N1)+H(N2))+ETA_EXT
+          IF(DEPTH<=MIN_DEPTH) &
+               & CALL FATAL_ERROR('TYPE 4 CHAR: INVALID EDGE WATER DEPTH')
+          G=0.5_SP*(GRAV_N(N1)+GRAV_N(N2))
+          IF(G<=0.0_SP) CALL FATAL_ERROR('TYPE 4 CHAR: INVALID GRAVITY')
+          CALL NEST4_CHARACTERISTIC_PAIR(U_INT,ETA_INT,U_EXT,ETA_EXT,G,DEPTH, &
+               & UN_BC,ETA_BC)
+          IF(.NOT. IEEE_IS_FINITE(ETA_BC) .OR. .NOT. IEEE_IS_FINITE(UN_BC)) &
+               & CALL FATAL_ERROR('TYPE 4 CHAR: NONFINITE BOUNDARY STATE')
+          N4_UN_TARGET(J,E)=UN_BC
+          L=N4_LENGTH(J,E)
+          N4_ETA_SUM(N1)=N4_ETA_SUM(N1)+L*ETA_BC
+          N4_ETA_SUM(N2)=N4_ETA_SUM(N2)+L*ETA_BC
+       END DO
+    END DO
+    ! The existing AEXCHANGE immediately after this routine updates halos.
+    DO I=1,IOBCN
+       J=I_OBC_N(I)
+       ELF(J)=N4_ETA_SUM(J)/N4_ETA_LENGTH(J)
+       IF(H(J)+ELF(J)<=MIN_DEPTH) &
+            & CALL FATAL_ERROR('TYPE 4 CHAR: OBC ELEVATION WOULD DRY NODE')
+    END DO
+  END SUBROUTINE NEST4_CHAR_STAGE_EL
+
+  ! Called after the regular velocity BCOND, before the RK state update.
+  ! Applying to UAF/VAF (not UA/VA) ensures the next stage sees the modified
+  ! boundary velocity and the interior momentum solver is left unchanged.
+  SUBROUTINE NEST4_CHAR_STAGE_UV
+    IMPLICIT NONE
+    INTEGER :: J,INFO,IC
+    REAL(SP) :: U_NEW,V_NEW
+    DO IC=1,N4_NCELL
+       J=N4_CELLIDS(IC)
+       CALL NEST4_MATCH_EDGE_NORMALS(UAF(J),VAF(J),N4_NEDGE(J), &
+            & N4_NX(J,1:2),N4_NY(J,1:2),N4_UN_TARGET(J,1:2), &
+            & U_NEW,V_NEW,INFO)
+       IF(INFO/=0 .OR. .NOT. IEEE_IS_FINITE(U_NEW) .OR. &
+            & .NOT. IEEE_IS_FINITE(V_NEW)) &
+            & CALL FATAL_ERROR('TYPE 4 CHAR: INVALID B-GRID EDGE VELOCITY')
+       IF(SQRT((U_NEW-UAF(J))**2+(V_NEW-VAF(J))**2) > &
+            & NESTING_MAX_CORRECTION_SPEED) &
+            & CALL FATAL_ERROR('TYPE 4 CHAR: OBC VELOCITY CORRECTION TOO LARGE')
+       UAF(J)=U_NEW
+       VAF(J)=V_NEW
+    END DO
+  END SUBROUTINE NEST4_CHAR_STAGE_UV
+
+  ! Flather OBC on the open-edge flux (flux form). EXTEL_EDGE keeps the native
+  ! half-edge divergence of the OBC control volumes; this adds their missing
+  ! exterior faces. Each OBC node owns half of each adjacent open edge, and that
+  ! half-edge carries the parent's normal transport plus the outgoing-wave
+  ! correction from the node's OWN sea level:
+  !     q_n = D*un_parent + sqrt(g*D)*(eta - eta_parent),   D = h + eta at the node.
+  ! The edge cell's velocity is NOT changed: it stays FVCOM's momentum solution,
+  ! which also carries the interior fluxes between the inner node and the OBC
+  ! nodes. (Overwriting it with the Flather velocity, as the first version did,
+  ! drains the inner node whatever its pressure gradient and is linearly unstable.)
+  ! A per-node sea level also damps node-to-node noise that an edge mean cannot see.
+  ! EL is the RK stage state used by EXTEL_EDGE's interior fluxes; the parent
+  ! values come from NEST4_FLATHER_STAGE_NEST at that state's time.
+  SUBROUTINE NEST4_FLATHER_ADD_FLUX(XFLUX)
+    IMPLICIT NONE
+    REAL(SP), INTENT(INOUT) :: XFLUX(0:MT)
+    INTEGER :: IC,J,E,K,N
+    REAL(SP) :: HALF_FLUX,HALF_OWN,UN,DEPTH,G,L
+
+    CALL NEST4_CHAR_INIT
+    IF(.NOT. N4_FL_READY) &
+         & CALL FATAL_ERROR('TYPE 4 FLATHER: PARENT STAGE VALUES NOT SET')
+    ! Include halo cells: their open edges can bound an owned OBC node.
+    ! Each physical open edge occurs once in this rank's cell/edge cache.
+    DO IC=1,N4_NCELL
+       J=N4_CELLIDS(IC)
+       DO E=1,N4_NEDGE(J)
+          L=N4_LENGTH(J,E)
+          ! FVCOM's own transport through this edge, used only while ramping.
+          UN=UA(J)*N4_NX(J,E)+VA(J)*N4_NY(J,E)
+          DO K=1,2
+             IF(K==1) THEN
+                N=N4_N1(J,E)
+             ELSE
+                N=N4_N2(J,E)
+             END IF
+             DEPTH=H(N)+EL(N)
+             IF(.NOT. IEEE_IS_FINITE(DEPTH) .OR. DEPTH<=MIN_DEPTH) &
+                  & CALL FATAL_ERROR('TYPE 4 FLATHER: INVALID OBC NODE WATER DEPTH')
+             G=GRAV_N(N)
+             IF(G<=0.0_SP .OR. .NOT. IEEE_IS_FINITE(G)) &
+                  & CALL FATAL_ERROR('TYPE 4 FLATHER: INVALID GRAVITY')
+             ! Outward transport is positive.
+             HALF_FLUX=0.5_SP*L*(DEPTH*N4_FL_UN(J,E) + &
+                  & SQRT(G*DEPTH)*(EL(N)-N4_FL_ETA(N)))
+             IF(N4_FL_RAMP<1.0_SP) THEN
+                ! Zero ramp keeps FVCOM's own flux through this half-edge.
+                HALF_OWN=0.5_SP*L*D1(J)*UN
+                HALF_FLUX=HALF_OWN+N4_FL_RAMP*(HALF_FLUX-HALF_OWN)
+             END IF
+             IF(.NOT. IEEE_IS_FINITE(HALF_FLUX)) &
+                  & CALL FATAL_ERROR('TYPE 4 FLATHER: NONFINITE OPEN EDGE FLUX')
+             XFLUX(N)=XFLUX(N)+HALF_FLUX
+          END DO
+       END DO
+    END DO
+  END SUBROUTINE NEST4_FLATHER_ADD_FLUX
+
+  ! Parent values for the Flather flux at time NOW: the time of the RK stage
+  ! state that EXTEL_EDGE integrates (EXTERNAL_STEP calls this just before it).
+  ! Sea level at each OBC node of the open-edge cache, and the parent's normal
+  ! velocity on each open edge (from its cell-centred depth-mean velocity).
+  SUBROUTINE NEST4_FLATHER_STAGE_NEST(NOW)
+    IMPLICIT NONE
+    TYPE(TIME), INTENT(IN) :: NOW
+    INTEGER :: STEP,PREV,NEXT,J,E,N1,N2,IDX,IC
+    REAL(DP) :: NUMER,DENOM,PW,NW
+
+    CALL NEST4_CHAR_INIT
+    IF(NESTING_DATA%TIME_BLK(1)>NOW .OR. &
+         & NESTING_DATA%TIME_BLK(NESTING_DATA%NBLK)<NOW) CALL UPDATE_BLOCK(NOW)
+    DO STEP=2,NESTING_DATA%NBLK
+       IF(NOW <= NESTING_DATA%TIME_BLK(STEP)) EXIT
+    END DO
+    STEP=MIN(STEP,NESTING_DATA%NBLK)
+    PREV=STEP-1; NEXT=STEP
+    NUMER=SECONDS(NOW-NESTING_DATA%TIME_BLK(PREV))
+    DENOM=SECONDS(NESTING_DATA%TIME_BLK(NEXT)-NESTING_DATA%TIME_BLK(PREV))
+    IF(DENOM<=0.0_DP .OR. NUMER<0.0_DP .OR. NUMER>DENOM) &
+         & CALL FATAL_ERROR('TYPE 4 FLATHER: INVALID PARENT TIME BRACKET')
+    NW=NUMER/DENOM; PW=1.0_DP-NW
+    N4_FL_RAMP=NEST4_RAMP_FACTOR(NOW)
+
+    DO IC=1,N4_NCELL
+       J=N4_CELLIDS(IC)
+       IDX=N4_CELLMAP(J)
+       DO E=1,N4_NEDGE(J)
+          N1=N4_N1(J,E); N2=N4_N2(J,E)
+          N4_FL_UN(J,E)=REAL(PW,SP)*( &
+               & NESTING_DATA%UA_BLK(IDX,PREV)*N4_NX(J,E)+ &
+               & NESTING_DATA%VA_BLK(IDX,PREV)*N4_NY(J,E)) + &
+               & REAL(NW,SP)*( &
+               & NESTING_DATA%UA_BLK(IDX,NEXT)*N4_NX(J,E)+ &
+               & NESTING_DATA%VA_BLK(IDX,NEXT)*N4_NY(J,E))
+          N4_FL_ETA(N1)=REAL(PW,SP)*NESTING_DATA%EL_BLK(N4_NODEMAP(N1),PREV)+ &
+               & REAL(NW,SP)*NESTING_DATA%EL_BLK(N4_NODEMAP(N1),NEXT)
+          N4_FL_ETA(N2)=REAL(PW,SP)*NESTING_DATA%EL_BLK(N4_NODEMAP(N2),PREV)+ &
+               & REAL(NW,SP)*NESTING_DATA%EL_BLK(N4_NODEMAP(N2),NEXT)
+          IF(.NOT. IEEE_IS_FINITE(N4_FL_UN(J,E)) .OR. &
+               & .NOT. IEEE_IS_FINITE(N4_FL_ETA(N1)) .OR. &
+               & .NOT. IEEE_IS_FINITE(N4_FL_ETA(N2))) &
+               & CALL FATAL_ERROR('TYPE 4 FLATHER: NONFINITE PARENT VALUES')
+       END DO
+    END DO
+    N4_FL_READY=.TRUE.
+  END SUBROUTINE NEST4_FLATHER_STAGE_NEST
+
+  ! NESTING_NUDGE_COAST: cache the nesting zone's land cells with exactly one
+  ! land edge (ISBCE 1), and the unit tangent of that edge. The land edge is the
+  ! mesh-exterior edge (NBE 0) whose two nodes are both on the mesh boundary and
+  ! not both open-boundary nodes. A cell where this is not unique (possible only
+  ! at the rim of a halo) gets no tangent and is left alone; its owner has it.
+  ! FVCOM's land condition keeps land-cell velocities along this same edge.
+  SUBROUTINE NEST4_COAST_INIT
+# if defined (SPHERICAL)
+    USE MOD_SPHERICAL, ONLY : ARCX, ARCY
+# endif
+    IMPLICIT NONE
+    INTEGER :: I,J,E,N1,N2,NC,NE1,NE2
+    REAL(DP) :: DX,DY,ELEN
+    IF(N4_COAST_READY) RETURN
+    ALLOCATE(N4_TANX(0:NT),N4_TANY(0:NT),N4_COAST_I(MAX(NESTING_GRID%NT,1)))
+    N4_TANX=0.0_SP; N4_TANY=0.0_SP; N4_COAST_I=0; N4_NCOAST=0
+    DO I=1,NESTING_GRID%NT
+       J=NESTING_GRID%ELID_X(I)
+       IF(J<1 .OR. J>NT) CYCLE
+       IF(ISBCE(J)/=1) CYCLE
+       NC=0; NE1=0; NE2=0
+       DO E=1,3
+          IF(NBE(J,E)/=0) CYCLE
+          N1=NV(J,MOD(E,3)+1)
+          N2=NV(J,MOD(E+1,3)+1)
+          IF(ISONB(N1)==0 .OR. ISONB(N2)==0) CYCLE
+          IF(ISONB(N1)==2 .AND. ISONB(N2)==2) CYCLE
+          NC=NC+1; NE1=N1; NE2=N2
+       END DO
+       IF(NC/=1) CYCLE
+# if defined (SPHERICAL)
+       CALL ARCX(REAL(VX(NE1),DP),REAL(VY(NE1),DP), &
+            & REAL(VX(NE2),DP),REAL(VY(NE2),DP),DX)
+       CALL ARCY(REAL(VX(NE1),DP),REAL(VY(NE1),DP), &
+            & REAL(VX(NE2),DP),REAL(VY(NE2),DP),DY)
+# else
+       DX=REAL(VX(NE2),DP)-REAL(VX(NE1),DP)
+       DY=REAL(VY(NE2),DP)-REAL(VY(NE1),DP)
+# endif
+       ELEN=SQRT(DX*DX+DY*DY)
+       IF(ELEN<=0.0_DP .OR. .NOT. IEEE_IS_FINITE(ELEN)) &
+            & CALL FATAL_ERROR('TYPE 4 COAST: DEGENERATE LAND EDGE')
+       N4_TANX(J)=REAL(DX/ELEN,SP)
+       N4_TANY(J)=REAL(DY/ELEN,SP)
+       N4_NCOAST=N4_NCOAST+1
+       N4_COAST_I(N4_NCOAST)=I
+    END DO
+    IF(DBG_SET(DBG_LOG)) WRITE(IPT,*) 'TYPE 4 COAST: LAND CELLS NUDGED ALONG THE COAST ON THIS RANK: ', &
+         & N4_NCOAST
+    N4_COAST_READY=.TRUE.
+  END SUBROUTINE NEST4_COAST_INIT
+
+  ! NESTING_NUDGE_COAST: relax the along-coast part of the 3-D shear in the
+  ! zone's land cells (one land edge) towards the parent, keeping the model's
+  ! depth mean, as SET_VAR does for the other zone cells (NEST4_RELAX_SHEAR).
+  ! The across-coast part is left as it is. SET_VAR handles U and V one at a
+  ! time and skips land cells (NEST4_CELL_WEIGHT is 0 there), so INTERNAL_STEP
+  ! calls this after SET_VAR(U=UF) and SET_VAR(V=VF).
+  SUBROUTINE NEST4_RELAX_COAST_SHEAR(NOW,U,V)
+    IMPLICIT NONE
+    TYPE(TIME), INTENT(IN) :: NOW
+    REAL(SP), ALLOCATABLE, INTENT(INOUT) :: U(:,:),V(:,:)
+    REAL(SP), DIMENSION(KBM1)   :: PHY_Z,VZU,VZV,UT,PT,RES
+    REAL(SP), DIMENSION(KBM1_L) :: ZM,VSU,VSV
+    REAL(DP) :: NUMER,DENOM,PW,NW
+    REAL(SP) :: W,R
+    INTEGER :: STEP,PREV,NEXT,IC,I,J
+
+    IF(.NOT. NESTING_NUDGE_COAST .OR. TRIM(NESTING_TYPE)/='4') RETURN
+    CALL NEST4_COAST_INIT
+    IF(N4_NCOAST==0) RETURN
+    IF(NESTING_DATA%TIME_BLK(1)>NOW .OR. &
+         & NESTING_DATA%TIME_BLK(NESTING_DATA%NBLK)<NOW) CALL UPDATE_BLOCK(NOW)
+    DO STEP=2,NESTING_DATA%NBLK
+       IF(NOW <= NESTING_DATA%TIME_BLK(STEP)) EXIT
+    END DO
+    STEP=MIN(STEP,NESTING_DATA%NBLK)
+    PREV=STEP-1; NEXT=STEP
+    NUMER=SECONDS(NOW-NESTING_DATA%TIME_BLK(PREV))
+    DENOM=SECONDS(NESTING_DATA%TIME_BLK(NEXT)-NESTING_DATA%TIME_BLK(PREV))
+    IF(DENOM<=0.0_DP .OR. NUMER<0.0_DP .OR. NUMER>DENOM) &
+         & CALL FATAL_ERROR('TYPE 4 COAST: INVALID PARENT TIME BRACKET')
+    NW=NUMER/DENOM; PW=1.0_DP-NW
+    R=NEST4_RAMP_FACTOR(NOW)
+    IF(R<=0.0_SP) RETURN
+
+    DO IC=1,N4_NCOAST
+       I=N4_COAST_I(IC)
+       J=NESTING_GRID%ELID_X(I)
+       W=R*NEST4_RELAX_WEIGHT(N4_CELL_ALPHA(I),DTI,NESTING_TAU_SHEAR,.FALSE.)
+       ZM(1:KBM1_L)=ZZ1_L(I,1:KBM1_L)
+       PHY_Z(1:KBM1)=ZZ1(J,1:KBM1)
+       VSU(1:KBM1_L)=REAL(NESTING_DATA%U_BLK(I,1:KBM1_L,PREV)*PW + &
+            & NESTING_DATA%U_BLK(I,1:KBM1_L,NEXT)*NW,SP)
+       VSV(1:KBM1_L)=REAL(NESTING_DATA%V_BLK(I,1:KBM1_L,PREV)*PW + &
+            & NESTING_DATA%V_BLK(I,1:KBM1_L,NEXT)*NW,SP)
+       CALL SINTER_EXTRP_NONE(ZM,VSU,PHY_Z,VZU,KBM1_L,KBM1)
+       CALL SINTER_EXTRP_NONE(ZM,VSV,PHY_Z,VZV,KBM1_L,KBM1)
+       ! Along-coast components of the parent and the model profiles.
+       PT=VZU*N4_TANX(J)+VZV*N4_TANY(J)
+       UT=U(J,1:KBM1)*N4_TANX(J)+V(J,1:KBM1)*N4_TANY(J)
+       CALL NEST4_RELAX_SHEAR(UT,PT,DZ1(J,1:KBM1),W,RES)
+       ! Add the change along the coast only.
+       U(J,1:KBM1)=U(J,1:KBM1)+(RES-UT)*N4_TANX(J)
+       V(J,1:KBM1)=V(J,1:KBM1)+(RES-UT)*N4_TANY(J)
+    END DO
+  END SUBROUTINE NEST4_RELAX_COAST_SHEAR
+
+  ! Conservative operator-split transport/SSH update, once per internal DTI.
+  ! Never mutate FVCOM state until the projection converges and has been checked.
+  SUBROUTINE NEST4_CORRECT_BAROTROPIC(NOW)
+# if defined (SPHERICAL)
+    USE MOD_NORTHPOLE, ONLY : NODE_NORTHPOLE
+# endif
+    IMPLICIT NONE
+    TYPE(TIME), INTENT(IN) :: NOW
+    INTEGER :: STEP,PREV,NEXT,I,J,INFO,ITER
+    REAL(DP) :: NUMER,DENOM,PW,NW,NET_VOLUME_CHANGE
+    REAL(SP) :: W,RELRES,DEPTH_NEW,WN,WT,DNORM,R_NEST
+    REAL(SP), ALLOCATABLE :: DA(:),QSX(:),QSY(:),MOB(:),DQX(:),DQY(:)
+    REAL(SP), ALLOCATABLE :: NEW_EL(:),NEW_EL1(:),NEW_D1(:)
+    REAL(SP), ALLOCATABLE :: OBC_NX(:),OBC_NY(:)
+    REAL(SP), ALLOCATABLE :: DIVQ(:)
+    REAL(SP) :: EFLUX,DTAN
+    INTEGER :: INODE,ICELL,IA,IB
+
+    IF(TRIM(NESTING_TYPE)/='4') RETURN
+# if defined (SPHERICAL)
+    ! EXTEL_EDGE_XY replaces the polar stencil, so standard B cannot be used.
+    IF(NODE_NORTHPOLE/=0) CALL FATAL_ERROR('TYPE 4: NORTH POLE GRID NOT SUPPORTED')
+# endif
+    IF(NESTING_DATA%TIME_BLK(1)>NOW .OR. &
+         & NESTING_DATA%TIME_BLK(NESTING_DATA%NBLK)<NOW) CALL UPDATE_BLOCK(NOW)
+    DO STEP=2,NESTING_DATA%NBLK
+       IF(NOW <= NESTING_DATA%TIME_BLK(STEP)) EXIT
+    END DO
+    STEP=MIN(STEP,NESTING_DATA%NBLK)
+    PREV=STEP-1; NEXT=STEP
+    NUMER=SECONDS(NOW-NESTING_DATA%TIME_BLK(PREV))
+    DENOM=SECONDS(NESTING_DATA%TIME_BLK(NEXT)-NESTING_DATA%TIME_BLK(PREV))
+    IF(DENOM<=0.0_DP .OR. NUMER<0.0_DP .OR. NUMER>DENOM) &
+         & CALL FATAL_ERROR('TYPE 4: BAD TIME BRACKET IN BAROTROPIC CORRECTION')
+    NW=NUMER/DENOM; PW=1.0_DP-NW
+    R_NEST=NEST4_RAMP_FACTOR(NOW)
+    IF(R_NEST<=0.0_SP) RETURN
+    EL_NEST=NESTING_DATA%EL_BLK(:,PREV)*PW+NESTING_DATA%EL_BLK(:,NEXT)*NW
+    UA_NEST=NESTING_DATA%UA_BLK(:,PREV)*PW+NESTING_DATA%UA_BLK(:,NEXT)*NW
+    VA_NEST=NESTING_DATA%VA_BLK(:,PREV)*PW+NESTING_DATA%VA_BLK(:,NEXT)*NW
+
+    ALLOCATE(DA(0:MT),QSX(0:NT),QSY(0:NT),MOB(0:NT), &
+         & DQX(0:NT),DQY(0:NT),NEW_EL(0:MT),NEW_EL1(0:NT),NEW_D1(0:NT))
+    DA=0.0_SP; QSX=0.0_SP; QSY=0.0_SP; MOB=0.0_SP
+    ! Use FVCOM's inward OBC node normals and adjacent OBC-element mapping.
+    ! Sum node normals first, then normalize per element. Sign of the normal
+    ! is immaterial to the two-component relaxation tensor.
+    ALLOCATE(OBC_NX(0:NT),OBC_NY(0:NT))
+    OBC_NX=0.0_SP; OBC_NY=0.0_SP
+    DO INODE=1,IOBCN
+       DO ICELL=1,NADJC_OBC(INODE)
+          J=ADJC_OBC(INODE,ICELL)
+          IF(J<1 .OR. J>NT) CYCLE
+          IF(ISBCE(J)/=2) CYCLE
+          OBC_NX(J)=OBC_NX(J)+NXOBC(INODE)
+          OBC_NY(J)=OBC_NY(J)+NYOBC(INODE)
+       END DO
+    END DO
+# if defined (MULTIPROCESSOR)
+    IF(PAR) CALL AEXCHANGE(EC,MYID,NPROCS,OBC_NX,OBC_NY)
+# endif
+
+    ! Nodal sea-level target. OBC nodes get no target: they were already clamped
+    ! during every RK stage in EXTERNAL_STEP, or, with the Flather OBC, they take
+    ! the volume the projection moves through them (below).
+    DO I=1,NESTING_GRID%MT
+       J=NESTING_GRID%NLID_X(I)
+       IF(ISONB(J)/=0) CYCLE
+       W=NEST4_NODE_WEIGHT(I,DTI,NESTING_TAU_ETA)
+       DA(J)=R_NEST*W*(EL_NEST(I)-EL(J))
+    END DO
+    IF(NESTING_NUDGE_COAST) CALL NEST4_COAST_INIT
+    DO I=1,NESTING_GRID%NT
+       J=NESTING_GRID%ELID_X(I)
+       IF(NESTING_NUDGE_COAST .AND. ISBCE(J)==1) THEN
+          ! Land cell with one land edge: relax only the along-coast transport,
+          ! and let the projection correct it only along the coast
+          ! (NEST4_PROJECT_TRANSPORT's TANX/TANY), so the no-normal-flow
+          ! condition is kept. Cells with two land edges stay untouched.
+          IF(N4_TANX(J)**2+N4_TANY(J)**2>0.0_SP) THEN
+             W=R_NEST*NEST4_RELAX_WEIGHT(N4_CELL_ALPHA(I),DTI,NESTING_TAU_TRANSPORT,.FALSE.)
+             DTAN=(UA_NEST(I)-UA(J))*N4_TANX(J)+(VA_NEST(I)-VA(J))*N4_TANY(J)
+             QSX(J)=W*D1(J)*DTAN*N4_TANX(J)
+             QSY(J)=W*D1(J)*DTAN*N4_TANY(J)
+             MOB(J)=N4_CELL_ALPHA(I)
+          END IF
+          CYCLE
+       END IF
+       IF(ISBCE(J)==1 .OR. ISBCE(J)==3) CYCLE
+       ! The characteristic RK update already set boundary-cell normal
+       ! transport. Do not overwrite it with the post-step projection.
+       ! The Flather OBC acts on the open-edge flux only and leaves the edge
+       ! cells' velocity to FVCOM, so they are relaxed here as without it.
+       IF(NESTING_CHARACTERISTIC_OBC .AND. ISBCE(J)==2) CYCLE
+       IF(ISBCE(J)==2) THEN
+          ! Separate physical e-folding times at the open boundary. Unlike
+          ! the hard OBC tracer/shear weight, these are NOT direct overwrites.
+          DNORM=SQRT(OBC_NX(J)**2+OBC_NY(J)**2)
+          IF(DNORM<=1.0E-6_SP .OR. .NOT. IEEE_IS_FINITE(DNORM)) &
+               & CALL FATAL_ERROR('TYPE 4: OBC CELL NORMAL MISSING OR AMBIGUOUS')
+          WN=R_NEST*NEST4_RELAX_WEIGHT(1.0_SP,DTI,NESTING_TAU_TRANSPORT_NORMAL,.FALSE.)
+          WT=R_NEST*NEST4_RELAX_WEIGHT(1.0_SP,DTI,NESTING_TAU_TRANSPORT_TANGENTIAL,.FALSE.)
+          CALL NEST4_TRANSPORT_TARGET(UA_NEST(I)-UA(J),VA_NEST(I)-VA(J), &
+               & D1(J),OBC_NX(J)/DNORM,OBC_NY(J)/DNORM,WN,WT,QSX(J),QSY(J))
+       ELSEIF(COUNT(ISONB(NV(J,1:3))==2)>0 .AND. &
+            & NESTING_TAU_TRANSPORT_NORMAL==NESTING_TAU_TRANSPORT_TANGENTIAL) THEN
+          ! Diagnostic OBC vertex band: treat one-OBC-node cells like OBC
+          ! edge cells when normal and tangential relaxation times are equal.
+          ! With WN==WT the target is isotropic and requires no edge normal.
+          W=R_NEST*NEST4_RELAX_WEIGHT(1.0_SP,DTI,NESTING_TAU_TRANSPORT_NORMAL,.FALSE.)
+          QSX(J)=W*D1(J)*(UA_NEST(I)-UA(J))
+          QSY(J)=W*D1(J)*(VA_NEST(I)-VA(J))
+       ELSE
+          ! Use the interior factor with the existing isotropic timescale.
+          W=R_NEST*NEST4_CELL_WEIGHT(I,DTI,NESTING_TAU_TRANSPORT)
+          QSX(J)=W*D1(J)*(UA_NEST(I)-UA(J))
+          QSY(J)=W*D1(J)*(VA_NEST(I)-VA(J))
+       END IF
+       ! As with the former file weights, alpha also weights how the
+       ! conservative correction is distributed among eligible cells.
+       MOB(J)=N4_CELL_ALPHA(I)
+    END DO
+
+    IF(NESTING_NUDGE_COAST) THEN
+       ! Sea-level target at the zone's coastal nodes, as at the other zone
+       ! nodes. Only where an adjacent cell is mobile: otherwise the projection
+       ! cannot deliver it (it would stop as unreachable). Owned nodes only;
+       ! halo values come from their owners.
+       DO I=1,NESTING_GRID%MT
+          J=NESTING_GRID%NLID_X(I)
+          IF(J<1 .OR. J>M) CYCLE
+          IF(ISONB(J)/=1) CYCLE
+          IF(.NOT. ANY(MOB(NBVE(J,1:NTVE(J)))>0.0_SP)) CYCLE
+          W=NEST4_NODE_WEIGHT(I,DTI,NESTING_TAU_ETA)
+          DA(J)=R_NEST*W*(EL_NEST(I)-EL(J))
+       END DO
+       CALL NEST4_PROJECT_TRANSPORT(M,MT,NT,NCV,NTRG,NIEC,DLTXE,DLTYE, &
+            & ART1,ISONB,MOB,DA,QSX,QSY,DTI,DQX,DQY,INFO,ITER,RELRES, &
+            & NEST4_EXCHANGE_NODE,NEST4_EXCHANGE_CELL,NEST4_SUM_DP, &
+            & TANX=N4_TANX,TANY=N4_TANY)
+    ELSE
+       CALL NEST4_PROJECT_TRANSPORT(M,MT,NT,NCV,NTRG,NIEC,DLTXE,DLTYE, &
+            & ART1,ISONB,MOB,DA,QSX,QSY,DTI,DQX,DQY,INFO,ITER,RELRES, &
+            & NEST4_EXCHANGE_NODE,NEST4_EXCHANGE_CELL,NEST4_SUM_DP)
+    END IF
+    IF(INFO/=0) THEN
+       WRITE(IPT,*) 'TYPE 4: BAROTROPIC PROJECTION FAILED: ',INFO,ITER,RELRES
+       CALL FATAL_ERROR('TYPE 4: CONSERVATIVE PROJECTION DID NOT CONVERGE')
+    END IF
+
+    ! Never cap a converged correction: clipping would violate continuity.
+    ! Reject the entire step instead if a user-configured safety bound is hit.
+    IF(NEST4_MAX_DP(REAL(MAXVAL(SQRT(DQX(1:N)**2+DQY(1:N)**2) / &
+         & MAX(D1(1:N),MIN_DEPTH)),DP)) > REAL(NESTING_MAX_CORRECTION_SPEED,DP)) &
+         & CALL FATAL_ERROR('TYPE 4: REQUIRED TRANSPORT CORRECTION EXCEEDS SPEED LIMIT')
+    IF(NESTING_FLATHER_OBC) THEN
+       ! The projection treats OBC nodes as free sources (BTYPE 2). With a
+       ! clamped OBC sea level that is right; with the Flather OBC their sea
+       ! level is FVCOM's own, so the volume the correction moves through an
+       ! OBC node's control volume must change its sea level, exactly as the
+       ! constraint does at every other node: ART1*DA/DTI = -B(DQ).
+       ! B is EXTEL_EDGE's half-edge divergence (net outflow); NCV includes the
+       ! halo cells, and DQX/DQY are already exchanged, so owned nodes are complete.
+       ALLOCATE(DIVQ(0:MT)); DIVQ=0.0_SP
+       DO I=1,NCV
+          ICELL=NTRG(I); IA=NIEC(I,1); IB=NIEC(I,2)
+          EFLUX=-DQX(ICELL)*DLTYE(I)+DQY(ICELL)*DLTXE(I)
+          DIVQ(IA)=DIVQ(IA)-EFLUX
+          DIVQ(IB)=DIVQ(IB)+EFLUX
+       END DO
+       DO INODE=1,IOBCN
+          J=I_OBC_N(INODE)
+          DA(J)=-DTI*DIVQ(J)/ART1(J)
+       END DO
+       DEALLOCATE(DIVQ)
+    END IF
+    NET_VOLUME_CHANGE=NEST4_SUM_DP(SUM(REAL(ART1(1:M),DP)*REAL(DA(1:M),DP)))
+    IF(DBG_SET(DBG_SCL) .AND. MOD(IINT,100)==0) &
+         & WRITE(IPT,*) 'TYPE 4 D_VOLUME [m3] = ',NET_VOLUME_CHANGE
+    NEW_EL=EL+DA
+    IF(MINVAL(H(1:M)+NEW_EL(1:M))<=MIN_DEPTH) &
+         & CALL FATAL_ERROR('TYPE 4: PROJECTION WOULD CREATE DRY/INVALID DEPTH')
+    ! New element elevation must use the original FVCOM nodal-to-element operator.
+    ! N2E2D is applied only after a converged projection.
+    EL=NEW_EL
+# if defined (MULTIPROCESSOR)
+    IF(PAR) CALL AEXCHANGE(NC,MYID,NPROCS,EL)
+# endif
+    ELF=EL
+    CALL N2E2D(EL,EL1)
+    ELF1=EL1
+    D=H+EL
+    NEW_D1=H1+EL1
+    DO I=1,NT
+       ! Apply the projected *transport* (m2/s), not a velocity blend.
+       ! D1 in the numerator is the pre-projection depth.
+       DEPTH_NEW=NEW_D1(I)
+       IF(DEPTH_NEW<=MIN_DEPTH) CALL FATAL_ERROR('TYPE 4: BAD ELEMENT DEPTH')
+       UA(I)=(D1(I)*UA(I)+DQX(I))/DEPTH_NEW
+       VA(I)=(D1(I)*VA(I)+DQY(I))/DEPTH_NEW
+    END DO
+    D1=NEW_D1
+    UAF=UA; VAF=VA
+    DTFA=D
+    ! UARD/VARD are stored as sums over ISPLIT; ADJUST2D3D(2) divides by ISPLIT.
+    ! The operator-split correction must be reflected in the target 3D transport.
+    UARD=UARD+REAL(ISPLIT,SP)*DQX
+    VARD=VARD+REAL(ISPLIT,SP)*DQY
+# if defined (MULTIPROCESSOR)
+    IF(PAR) CALL AEXCHANGE(EC,MYID,NPROCS,UA,VA,D1)
+# endif
+    IF(DBG_SET(DBG_SCL) .AND. MOD(IINT,100)==0) &
+         & WRITE(IPT,*) 'TYPE 4 PROJECTION: ITER, RELRES = ',ITER,RELRES
+  END SUBROUTINE NEST4_CORRECT_BAROTROPIC
+
+  ! Communication adapters keep the projection kernel independent of MPI/FVCOM.
+  SUBROUTINE NEST4_EXCHANGE_NODE(F)
+    REAL(SP), ALLOCATABLE, INTENT(INOUT) :: F(:)
+# if defined (MULTIPROCESSOR)
+    IF(PAR) CALL AEXCHANGE(NC,MYID,NPROCS,F)
+# endif
+  END SUBROUTINE NEST4_EXCHANGE_NODE
+
+  SUBROUTINE NEST4_EXCHANGE_CELL(F)
+    REAL(SP), ALLOCATABLE, INTENT(INOUT) :: F(:)
+# if defined (MULTIPROCESSOR)
+    IF(PAR) CALL AEXCHANGE(EC,MYID,NPROCS,F)
+# endif
+  END SUBROUTINE NEST4_EXCHANGE_CELL
+
+  REAL(DP) FUNCTION NEST4_MAX_DP(X) RESULT(Y)
+    REAL(DP), INTENT(IN) :: X
+# if defined (MULTIPROCESSOR)
+    INTEGER :: IERR
+    IF(PAR) THEN
+       CALL MPI_ALLREDUCE(X,Y,1,MPI_DOUBLE_PRECISION,MPI_MAX,MPI_FVCOM_GROUP,IERR)
+    ELSE
+       Y=X
+    END IF
+# else
+    Y=X
+# endif
+  END FUNCTION NEST4_MAX_DP
+
+  REAL(DP) FUNCTION NEST4_SUM_DP(X) RESULT(Y)
+    REAL(DP), INTENT(IN) :: X
+# if defined (MULTIPROCESSOR)
+    INTEGER :: IERR
+    IF(PAR) THEN
+       CALL MPI_ALLREDUCE(X,Y,1,MPI_DOUBLE_PRECISION,MPI_SUM,MPI_FVCOM_GROUP,IERR)
+    ELSE
+       Y=X
+    END IF
+# else
+    Y=X
+# endif
+  END FUNCTION NEST4_SUM_DP
+
   SUBROUTINE UPDATE_BLOCK(NOW)
     IMPLICIT NONE
     TYPE(TIME) :: NOW
@@ -3218,8 +4199,10 @@ END SUBROUTINE GENMAP_NESTING
        END IF
 # endif
 
-    IF(TRIM(NESTING_TYPE) == '3') CALL NC_READ_VAR(VAR_WCELL,STKRNG=NESTING_DATA%RNG)
-    IF(TRIM(NESTING_TYPE) == '3') CALL NC_READ_VAR(VAR_WNODE,STKRNG=NESTING_DATA%RNG)
+    IF(TRIM(NESTING_TYPE) == '3') THEN
+       CALL NC_READ_VAR(VAR_WCELL,STKRNG=NESTING_DATA%RNG)
+       CALL NC_READ_VAR(VAR_WNODE,STKRNG=NESTING_DATA%RNG)
+    END IF
 
     ! TIME IS A PROBLEM IS THE BLOCK SIZE DOES NOT MATCH THE
     ! ALLOCATED SIZE
