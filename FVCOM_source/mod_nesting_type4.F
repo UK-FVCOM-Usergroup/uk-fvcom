@@ -7,7 +7,8 @@ MODULE MOD_NESTING_TYPE4
   PRIVATE
   PUBLIC :: NEST4_RELAX_WEIGHT, NEST4_RELAX_SHEAR, NEST4_PROJECT_TRANSPORT, &
        & NEST4_TRANSPORT_TARGET, NEST4_EDGE_NORMAL, NEST4_CHARACTERISTIC_PAIR, &
-       & NEST4_MATCH_EDGE_NORMALS, NEST4_FLATHER_NORMAL, NEST4_RAMP_WEIGHT
+       & NEST4_MATCH_EDGE_NORMALS, NEST4_FLATHER_NORMAL, NEST4_RAMP_WEIGHT, &
+       & NEST4_SPATIAL_PROFILE
 
 CONTAINS
 
@@ -106,6 +107,68 @@ CONTAINS
        W=REAL(0.5_DP*(1.0_DP-COS(ACOS(-1.0_DP)*FRACTION)),SP)
     END IF
   END FUNCTION NEST4_RAMP_WEIGHT
+
+  PURE SUBROUTINE NEST4_SPATIAL_PROFILE(NEIGHBORS, AT_OBC, AT_INTERIOR, ALPHA)
+    INTEGER, INTENT(IN) :: NEIGHBORS(:,:)
+    LOGICAL, INTENT(IN) :: AT_OBC(:), AT_INTERIOR(:)
+    REAL(SP), INTENT(OUT) :: ALPHA(:)
+    REAL(DP), PARAMETER :: INNER_ALPHA = 0.1_DP
+    INTEGER, ALLOCATABLE :: TO_OBC(:), TO_INTERIOR(:)
+    INTEGER :: I
+    REAL(DP) :: X
+
+    ALLOCATE(TO_OBC(SIZE(ALPHA)), TO_INTERIOR(SIZE(ALPHA)))
+    CALL NEST4_LAYER_DISTANCE(NEIGHBORS, AT_OBC, TO_OBC)
+    CALL NEST4_LAYER_DISTANCE(NEIGHBORS, AT_INTERIOR, TO_INTERIOR)
+    DO I=1,SIZE(ALPHA)
+       IF(TO_OBC(I)<0) THEN
+          ! A component without access to an OBC has only weak relaxation.
+          ALPHA(I)=REAL(INNER_ALPHA,SP)
+       ELSE IF(TO_OBC(I)==0 .OR. TO_INTERIOR(I)<0) THEN
+          ! OBC takes precedence if a one-row strip touches both sides.
+          ! A fully nested component has no inner interface to taper toward.
+          ALPHA(I)=1.0_SP
+       ELSE
+          ! Distance to both sides adapts the taper to the local strip width.
+          ! This cubic has zero slope at both ends within the nesting zone.
+          X=REAL(TO_INTERIOR(I),DP)/REAL(TO_OBC(I)+TO_INTERIOR(I),DP)
+          ALPHA(I)=REAL(INNER_ALPHA+(1.0_DP-INNER_ALPHA)*X*X*(3.0_DP-2.0_DP*X),SP)
+       END IF
+    END DO
+  END SUBROUTINE NEST4_SPATIAL_PROFILE
+
+  PURE SUBROUTINE NEST4_LAYER_DISTANCE(NEIGHBORS, STARTS, DISTANCE)
+    INTEGER, INTENT(IN) :: NEIGHBORS(:,:)
+    LOGICAL, INTENT(IN) :: STARTS(:)
+    INTEGER, INTENT(OUT) :: DISTANCE(:)
+    INTEGER, ALLOCATABLE :: QUEUE(:)
+    INTEGER :: FIRST, LAST, I, J, K
+
+    ! A multi-source breadth-first walk counts rows through connected wet-grid
+    ! topology. Coastlines and gaps cannot be crossed by straight-line shortcuts.
+    ALLOCATE(QUEUE(SIZE(DISTANCE)))
+    DISTANCE=-1
+    FIRST=1
+    LAST=0
+    DO I=1,SIZE(DISTANCE)
+       IF(.NOT. STARTS(I)) CYCLE
+       LAST=LAST+1
+       QUEUE(LAST)=I
+       DISTANCE(I)=0
+    END DO
+    DO WHILE(FIRST<=LAST)
+       I=QUEUE(FIRST)
+       FIRST=FIRST+1
+       DO K=1,SIZE(NEIGHBORS,1)
+          J=NEIGHBORS(K,I)
+          IF(J==0) CYCLE
+          IF(DISTANCE(J)>=0) CYCLE
+          DISTANCE(J)=DISTANCE(I)+1
+          LAST=LAST+1
+          QUEUE(LAST)=J
+       END DO
+    END DO
+  END SUBROUTINE NEST4_LAYER_DISTANCE
 
   PURE REAL(SP) FUNCTION NEST4_RELAX_WEIGHT(ALPHA_NEST, DT, TAU, ON_OBC) RESULT(W)
     REAL(SP), INTENT(IN) :: ALPHA_NEST, DT, TAU
