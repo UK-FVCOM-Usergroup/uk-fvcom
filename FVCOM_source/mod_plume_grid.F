@@ -1,9 +1,10 @@
+# if defined (PLUME_CALCULATED)
 MODULE MOD_PLUME_GRID
       USE MOD_PREC
       IMPLICIT NONE
       SAVE
       
-      REAL(SP), ALLOCATABLE ::    ART1_G(:), D_G(:), GRAV_GN(:)
+      REAL(SP), ALLOCATABLE ::    ART1_G(:), GRAV_GN(:)
       INTEGER,  ALLOCATABLE ::           NBSN_G(:,:), NTSN_G(:)
       REAL(SP), ALLOCATABLE ::            DZZ_G(:,:), ZZ_G(:,:)
 
@@ -25,30 +26,28 @@ MODULE MOD_PLUME_GRID
 
 # if defined (MULTIPROCESSOR)
         IF (SERIAL) THEN
+# endif
            IF (MSR) THEN
               ALLOCATE(ART1_G,  SOURCE = ART1)
               ALLOCATE(GRAV_GN, SOURCE = GRAV_N)
               ALLOCATE(ZZ_G,    SOURCE = ZZ)
-              ALLOCATE(D_G,     SOURCE = H) ! Assuming that it's ok to use constant depth (neglecting tides),
-                                            ! we do this so speed up the model.
               ALLOCATE(DZZ_G,   SOURCE = DZZ)
               ALLOCATE(NBSN_G,  SOURCE = NBSN)
               ALLOCATE(NTSN_G,  SOURCE = NTSN)
            END IF
 
+# if defined (MULTIPROCESSOR)
         ELSE IF (PAR) THEN
          ! Make room for the variables   
            ALLOCATE(ART1_G(0:MGL));              ART1_G    = ZERO
            ALLOCATE(GRAV_GN(0:MGL));             GRAV_GN   = ZERO
            ALLOCATE(ZZ_G(0:MGL,KB));             ZZ_G      = ZERO
-           ALLOCATE(D_G(0:MGL));                 D_G       = ZERO
            ALLOCATE(DZZ_G(0:MGL,KB));            DZZ_G     = ZERO
            ALLOCATE(NBSN_G(0:MGL,SIZE(NBSN,2))); NBSN_G    = ZERO
            ALLOCATE(NTSN_G(0:MGL));              NTSN_G    = ZERO
 
          ! Physical variables   
            CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,GRAV_N,GRAV_GN)
-           CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,H,D_G)
 
          ! Depth/sigma layer information
            CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,ZZ,ZZ_G)
@@ -57,15 +56,16 @@ MODULE MOD_PLUME_GRID
          ! Grid IDs and connectivity
            CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,ART1,ART1_G)
            CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,NTSN,NTSN_G)
-           ALLOCATE(NBSNg(SIZE(NBSN,1),SIZE(NBSN,2)));     NBSNg  = ZERO
+           ALLOCATE(NBSNg(0:MT,SIZE(NBSN,2)));     NBSNg  = ZERO
            DO I = 1,M
               NBSNg(I,:) = NGID_X(NBSN(I,:))
            END DO
            CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,NBSNg,NBSN_G)
            DEALLOCATE(NBSNg)
-# endif
         END IF
+# endif
         RETURN
       END SUBROUTINE SETUP_PLUME_GRID
 
 END MODULE MOD_PLUME_GRID
+# endif

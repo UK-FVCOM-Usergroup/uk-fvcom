@@ -58,7 +58,7 @@ MODS  = mod_prec.F	sinter.F	mod_types.F	mod_time.F	\
 	eqs_of_state.F	mod_bulk.F	mod_interp.F	mod_par.F	mod_biharmonic_momentum.F \
 	mod_par_special.F		mod_ncll.F	mod_nctools.F	\
 	mod_wd.F	mod_sng.F	mod_heatflux.F	mod_solar.F	\
-	mod_fabm_data.F mod_input.F	mod_fabm_3D.F	mod_force.F	\
+	mod_fabm_data.F mod_plume_grid.F mod_plume.F mod_input.F	mod_fabm_3D.F	mod_force.F	\
 	mod_obcs.F	mod_petsc.F	mod_tvd.F	mod_isf.F \
 	mod_semi_implicit.F		mod_non_hydro.F	mod_set_time.F	\
 	ice_kinds_mod.F	ice_model_size.F		ice_domain.F	\
@@ -174,7 +174,7 @@ tarfile:
 #--------------------------------------------------------------------------
 
 clean:
-		/bin/rm -f *.o *.mod *.f90
+		/bin/rm -f *.o *.mod *.f90 plume_regression
 
 clobber:	
 		make clean
@@ -227,3 +227,17 @@ mod_rotated_tracer.o: mod_rotated_diffusion.o mod_main.o mod_par.o mod_utils.o r
 adv_t.o adv_s.o: mod_rotated_tracer.o rotated_diffusion_config.h
 cntrl_prmtrs.o: rotated_diffusion_config.h
 endif
+
+# The calculated plume uses both the forcing and near-field modules.
+ifeq ($(ENABLE_PLUME_CALCULATED),ON)
+override CPPARGS += -DPLUME -DPLUME_CALCULATED
+endif
+mod_plume_grid.o: mod_main.o mod_utils.o mod_par.o
+mod_plume.o: mod_plume_grid.o eqs_of_state.o mod_fabm_data.o
+mod_force.o internal_step.o namelist.o fvcom.o: mod_plume.o
+
+.PHONY: check-plume
+check-plume: $(filter-out fvcom.o,$(FVCOM_OBJS))
+	$(CPP) $(CPPARGS) testing/plume/regression.F > plume_regression.f90
+	$(FC) $(FFLAGS) $(INCS) $(LDFLAGS) plume_regression.f90 $^ $(LIBS) -o plume_regression
+	./plume_regression

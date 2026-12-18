@@ -31,6 +31,7 @@
 ! Ps. To use this module, you must activate both "PLUME" and
 !     "PLUME_CALCULATED" when you compile the code.
 
+# if defined (PLUME_CALCULATED)
 MODULE MOD_PLUME
     USE ALL_VARS
     USE MOD_UTILS
@@ -45,8 +46,8 @@ MODULE MOD_PLUME
     LOGICAL PLUME_DIFFUSOR_ON
     INTEGER(SP) :: PLUME_RELEASE_NODEID          ! GLOBAL NODE ID WHERE PLUME IS RELEASED
     INTEGER(SP) :: PLUME_RELEASE_SIGMALAYER      ! THE SIGMA LAYER WHERE PLUME IS RELEASED
-    REAL(SP)    :: PLUME_DIFFUSOR_UP             ! Number of diffusors pointing down
-    REAL(SP)    :: PLUME_DIFFUSOR_DOWN           ! Number of diffusors pointing upward
+    REAL(SP)    :: PLUME_DIFFUSOR_UP             ! Number of upward ports
+    REAL(SP)    :: PLUME_DIFFUSOR_DOWN           ! Number of downward ports
     REAL(SP)    :: PLUME_DIFFUSOR_DISTANCE       ! Distance between diffusors
     REAL(SP)    :: PLUME_DIFFUSOR_RADIUS         ! Radius of the plume source
     REAL(SP)    :: PLUME_DIFFUSOR_DEPTH          ! Depth between bottom and diffusor
@@ -62,6 +63,13 @@ MODULE MOD_PLUME
     & PLUME_DIFFUSOR_DEPTH,                    &
     & PIPE_RADIUS
 	
+    ! Fluxes describe one of JETS identical rising jets. After coalescence
+    ! they describe the entire plume and JETS is one.
+    TYPE, PRIVATE :: PLUME_STATE
+       REAL(SP) :: FLOW, ROOT_MOM, BUOYANCY, JETS
+    END TYPE PLUME_STATE
+
+    PRIVATE :: PLUME_WEIGHTS, SOURCE_BUOYANCY, ADVANCE_PLUME
     CONTAINS
 
 !==============================================================================|
@@ -142,545 +150,327 @@ MODULE MOD_PLUME
 !==============================================================================|
 
 !==============================================================================|
-  SUBROUTINE UPDATE_PLUMES_CALCULATED
-! --------------------------------------------------------------------------------------
-!     This routine reads the volume-, momentum- and buoyancyflux, as well as the
-!     initial concentration of salt, tracer and temperature to give an estimate of
-!     where the plume will stop, the flux of matter to that designated sigma layer
-!     and the flux of matter from the layers where the plume entrains water from the
-!     surroundings.
+  ! FVCOM stores (density - 1000)/1000. Evaluate the source at the
+  ! same pressure as the ambient water (DENS1 takes dbar, DENS3 bar).
+  REAL(SP) FUNCTION SOURCE_BUOYANCY(SALT, TEMP, DEPTH, GRAVITY, AMBIENT, FLOW)
+    USE EQS_OF_STATE
+    IMPLICIT NONE
+    REAL(SP), INTENT(IN) :: SALT, TEMP, DEPTH, GRAVITY, AMBIENT, FLOW
+    REAL(SP) :: S_SRC(1), T_SRC(1), PRESSURE(1), RHO_SRC(1)
 
-!     Parameters and variables:
-!     ----------------
-!     NAMELIST INPUT:
-!     ----------------
-!     PIPE_RADIUS:  Radius of the pipe providing the effluent
-!     SOURCE_VOL:   Source volume flux
-!     PTEMP:        Initial plume temperature
-!     PSALT:        Initial plume salinity
-!     PTRACER:      Initial plume concentration
-!     Inode:        Node where the plume was released
-!     IFABM:        Id of FABM variable
-!     INS:          Input sigma layer
+    S_SRC = SALT
+    T_SRC = TEMP
+    SELECT CASE (SEA_WATER_DENSITY_FUNCTION)
+    CASE (SW_DENS1)
+       PRESSURE = GRAVITY*1.025_SP*DEPTH*0.1_SP
+       CALL FOFONOFF_MILLARD(S_SRC,T_SRC,PRESSURE,0.0_SP,RHO_SRC)
+    CASE (SW_DENS2)
+       CALL DENS2G(S_SRC,T_SRC,RHO_SRC)
+    CASE (SW_DENS3)
+       PRESSURE = GRAVITY*1.025_SP*DEPTH*0.01_SP
+       CALL JACKET_MCDOUGALL(S_SRC,T_SRC,PRESSURE,RHO_SRC)
+    CASE DEFAULT
+       CALL FATAL_ERROR("Unsupported plume density function",SEA_WATER_DENSITY_FUNCTION)
+    END SELECT
+    SOURCE_BUOYANCY = GRAVITY*FLOW*(AMBIENT-RHO_SRC(1))/(1.0_SP+AMBIENT)
+  END FUNCTION SOURCE_BUOYANCY
 
-!     PLUME INITIALIZATION VARIABLES
-!     ------------------------------
-!     PRHO:         Plume density at the source
-!     SOURCE_BUOY:  Plume buoyancy flux
+  ! Advance from one layer centre to the next using the same MTT equations
+  ! for a pipe, individual diffuser jets and the combined plume.
+  SUBROUTINE ADVANCE_PLUME(STATE, LAYER_DZ, N2, SPACING, ENTRAINED, REACHED)
+    USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_FINITE
+    IMPLICIT NONE
+    TYPE(PLUME_STATE), INTENT(INOUT) :: STATE
+    REAL(SP), INTENT(IN) :: LAYER_DZ, N2, SPACING
+    REAL(SP), INTENT(OUT) :: ENTRAINED
+    LOGICAL, INTENT(OUT) :: REACHED
+    REAL(SP), PARAMETER :: ENTCOEF = 0.07_SP
+    INTEGER, PARAMETER :: DIFFUSER_STEPS = 10
+    TYPE(PLUME_STATE) :: TRIAL
+    REAL(SP) :: DZ_STEP, MOMENTUM_SQUARED
+    INTEGER :: STEP, NSTEPS
 
-!     Data stored to all processors:
-!     ----------------
-!     PT:           Temperature of plume at the top, surroundings everywhere else
-!     PS:           Salinity of the plume at the top, surroundings everywhere else
-!     PTR:          FABM tracer concentration at the top, surroundings everwhere else
-!     PFLUX:        Volume flux caused by the plume
+    ! A failed substep leaves both the last reachable state and the
+    ! surrounding water unchanged, even if the jets have just merged.
+    REACHED = .FALSE.
+    ENTRAINED = 0.0_SP
+    TRIAL = STATE
+    NSTEPS = MERGE(DIFFUSER_STEPS,1,STATE%JETS > 1.0_SP)
+    DZ_STEP = LAYER_DZ/REAL(NSTEPS,SP)
+    DO STEP = 1,NSTEPS
+       MOMENTUM_SQUARED = TRIAL%ROOT_MOM**4+2.0_SP*TRIAL%BUOYANCY*TRIAL%FLOW*DZ_STEP
+       IF (.NOT.IEEE_IS_FINITE(MOMENTUM_SQUARED)) CALL FATAL_ERROR("Non-finite plume momentum")
+       IF (MOMENTUM_SQUARED <= 0.0_SP) RETURN
+       TRIAL%BUOYANCY = TRIAL%BUOYANCY-N2*TRIAL%FLOW*DZ_STEP
+       TRIAL%FLOW = TRIAL%FLOW+2.0_SP*ENTCOEF*TRIAL%ROOT_MOM*DZ_STEP
+       TRIAL%ROOT_MOM = SQRT(SQRT(MOMENTUM_SQUARED))
 
-!     LOCAL:
-!     ---------------
-!     DST:          Distance from releasenode to the rest of the nodes in the domain
-!     entcoef:      Entrainment coefficient
-!     area:         Area covered by the plume at MAXsigma
-!     radius:       Plume radius at MAXsigma
-!     Wn,Vn,Fn:     Updated volume-, momentum- and buoyancy flux
-!     PDEPTH:       Thickness of sigma layer (I,K)
-!     NN:           Nyquist frequency (intertial stratication frequency)
-!     TEMPPF:       Temperature in sigma layers, plume value at sigmalayer of release
-!     SALTPF:       Salinity                  ------||------
-!     FABMPF:       FABM tracer concentration ------||-------
-!     TMP:          Dummy variable to store data while reallocating RELEASENODES
-!     WEIGHT_TMP:   Dummy variable to store data while reallocating WEIGHT
-!     WEIGHT:       Weight number to ensure mass conservation when releasing the flux
-!                   over several nodes.
-!     RELEASENODES: The nodes over which we release the plume.
-!     INIT_V:       Initial volume source term, used when releasing the flux over
-!                   several nodes.
-!     PRESSURE:     Pressure where the plume is released, used to estimate density.
-!
-! Some variables might have not been included in this list in the later stages of
-! development. Feel free to update it.
-! ------------------------------------------------------------------------------------
-      USE EQS_OF_STATE
-      USE ALL_VARS
-      USE MOD_UTILS
-      USE MOD_PLUME_GRID
-# if defined (MULTIPROCESSOR)
-      USE MOD_PAR
-# endif
-# if defined (FABM)
-      USE MOD_FABM_DATA
-# endif 
-      IMPLICIT NONE
-      REAL(SP)                                ::  SOURCE_MOM, SOURCE_VOL, SOURCE_BUOY
-      REAL(SP)                                ::           PLUME_AREA,DST,PTEMP,PSALT
-      REAL(SP), ALLOCATABLE                   ::                         PFLUX_G(:,:)
-      REAL(SP), ALLOCATABLE                   ::          RHO1_G(:,:),PS(:,:),PT(:,:)
-      INTEGER                                 ::              A,B,C,INS,INODE,K,I,J,O
-      INTEGER                                 ::                       II,JJ,NEWROUND
-      REAL(SP)                                ::  INIT_V,entcoef,AREA,radius,Wn,Vn,Fn
-      REAL(SP), DIMENSION(KB)                 ::              PDEPTH,NN,TEMPPF,SALTPF
-      INTEGER,  ALLOCATABLE                   ::              TMP(:), RELEASENODES(:)
-      REAL(SP), ALLOCATABLE                   ::             WEIGHT_TMP(:), WEIGHT(:)
-      REAL(SP), DIMENSION(1:2)                ::             PRHO, PRESSURE, PTT, PSS
-      REAL(SP)                                ::                 diff_rad, radius_new
-
-# if defined (MULTIPROCESSOR)
-      INTEGER                                 ::                                 IERR
-# endif
-# if defined (FABM)
-      REAL(SP), ALLOCATABLE                   ::  FABMPF(:,:),PTRACER(:),PTR_TMP(:,:)
-      REAL(SP), ALLOCATABLE                   ::                           PTR(:,:,:)
-      INTEGER                                 ::                            IFABM,FAB
-# endif
-      ! Diffusor stuff
-      REAL(SP)                                ::  PLUME_SOURCE, PLUME_ANGLE, DIFF_MOM
-      REAL(SP)                                ::           Rdiff, Wdiff, PI, DIFF_VOL
-      REAL(SP)                                ::      PSF, PTF, TOT_PLUMES, DIFF_BUOY
-
-# if defined(FABM)
-      REAL(SP), ALLOCATABLE                   ::                              PTRF(:)
-# endif
-      ! MODEL ON OR OFF
-      LOGICAL                                 ::                            RUN_PLUME
-
-!     Constants and ICs
-      entcoef      = 0.07_SP  ! The exact value of this parameter is disputed
-      PI           = 4.0_SP*ATAN(1.0_SP)
-      RUN_PLUME    = .TRUE.
-
-!===================================================================================
-!                                Physical variables
-!===================================================================================
-! Initializing the code. The routine will only be run for the plume release node.
-# if defined (MULTIPROCESSOR)
-      IF(SERIAL) THEN
-         IF (MSR) THEN
-            ALLOCATE(PS, SOURCE = S1)
-            ALLOCATE(PT, SOURCE = T1)
-         END IF
-      ELSE IF (PAR) THEN
-         ALLOCATE(PS(0:MGL,KB), stat=ierr);       PS = 0.0_SP
-         ALLOCATE(PT(0:MGL,KB), stat=ierr);       PT = 0.0_SP
-         CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,S1,PS)
-         CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,T1,PT)
-      END IF
-# endif
-
-! FABM stuff
-# if defined (FABM)
-      IF (FABM_MODEL) THEN
-         IFABM = SIZE(FABM_ALL,3)
-         ALLOCATE(FABMPF(KB,IFABM));       FABMPF  = ZERO
-         ALLOCATE(PTRACER(IFABM));         PTRACER = ZERO
-# if defined (MULTIPROCESSOR)
-         IF (SERIAL) THEN
-            IF (MSR) THEN       ! In serial mode, you will always use the master node?
-               ALLOCATE(PTR, SOURCE = FABM_ALL)
-           END IF
-         ELSE IF (PAR) THEN
-            ALLOCATE(PTR(0:MGL,KB,IFABM));   PTR     = ZERO
-            CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,FABM_ALL,PTR)
-         END IF
-# endif
-      END IF
-# endif
-
-! =================================================================================
-
-# if defined (MULTIPROCESSOR)
-      IF (SERIAL) THEN
-         ALLOCATE(RHO1_G, SOURCE = RHO1)
-      ELSE IF (PAR) THEN
-         ALLOCATE(RHO1_G(0:MGL,KB),stat=ierr);           RHO1_G    = ZERO  
-         CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,RHO1,RHO1_G)
-      END IF
-# endif
-      ALLOCATE(PFLUX_G(0:MGL,KB),stat=ierr);             PFLUX_G   = ZERO
-
-! ============================================================================            
-
-    IF (MSR) THEN
-    IF(NUMPLM_GL>0) THEN
-    DO II = 1,NUMPLM_GL
-       INODE        =   INODEPLM(II)
-       INS          =   KSIGPLM(II)
-       PTEMP        =   TPLMDIS(II)
-       PSALT        =   SPLMDIS(II)
-       SOURCE_VOL   =   QPLMDIS(II)
-
-       IF (SOURCE_VOL.GT.0) THEN
-          RUN_PLUME = .TRUE.
-       ELSE
-          RUN_PLUME = .FALSE.
+       ! When radii touch, sum volume, momentum and buoyancy fluxes.
+       ! Finish this layer with the remaining substeps at the same dz.
+       IF (TRIAL%JETS <= 1.0_SP) CYCLE
+       IF (TRIAL%FLOW/TRIAL%ROOT_MOM >= SPACING/2.0_SP) THEN
+          TRIAL%FLOW = TRIAL%FLOW*TRIAL%JETS
+          TRIAL%ROOT_MOM = TRIAL%ROOT_MOM*SQRT(TRIAL%JETS)
+          TRIAL%BUOYANCY = TRIAL%BUOYANCY*TRIAL%JETS
+          TRIAL%JETS = 1.0_SP
        END IF
+    END DO
 
-       SOURCE_MOM   =   SOURCE_VOL/(PIPE_RADIUS) 
+    ENTRAINED = TRIAL%JETS*TRIAL%FLOW-STATE%JETS*STATE%FLOW
+    STATE = TRIAL
+    REACHED = .TRUE.
+  END SUBROUTINE ADVANCE_PLUME
 
+  ! Fill complete rings of neighbouring control volumes. Share the
+  ! remaining footprint across the outer ring in proportion to cell area.
+  SUBROUTINE PLUME_WEIGHTS(INODE, FOOTPRINT, NODES, WEIGHT, SEEN, COUNT_NODES)
+    USE MOD_PLUME_GRID
+    IMPLICIT NONE
+    INTEGER, INTENT(IN) :: INODE
+    REAL(SP), INTENT(IN) :: FOOTPRINT
+    INTEGER, INTENT(OUT) :: NODES(:), COUNT_NODES
+    REAL(SP), INTENT(OUT) :: WEIGHT(:)
+    LOGICAL, INTENT(INOUT) :: SEEN(:)
+    INTEGER :: FIRST, LAST, I, J, NEIGHBOUR
+    REAL(SP) :: COVERED, RING_AREA
+
+    FIRST = 1
+    COUNT_NODES = 1
+    NODES(1) = INODE
+    SEEN(INODE) = .TRUE.
+    COVERED = ART1_G(INODE)
+    WEIGHT(1) = COVERED
+    DO WHILE (COVERED < FOOTPRINT)
+       LAST = COUNT_NODES
+       DO I = FIRST,LAST
+          DO J = 1,NTSN_G(NODES(I))
+             NEIGHBOUR = NBSN_G(NODES(I),J)
+             IF (NEIGHBOUR < 1 .OR. NEIGHBOUR > MGL) CYCLE
+             IF (SEEN(NEIGHBOUR)) CYCLE
+             IF (ART1_G(NEIGHBOUR) <= ZERO) CYCLE
+             SEEN(NEIGHBOUR) = .TRUE.
+             COUNT_NODES = COUNT_NODES+1
+             NODES(COUNT_NODES) = NEIGHBOUR
+             WEIGHT(COUNT_NODES) = ART1_G(NEIGHBOUR)
+          END DO
+       END DO
+       IF (COUNT_NODES == LAST) EXIT  ! All reachable nodes are included.
+       FIRST = LAST+1
+       RING_AREA = SUM(WEIGHT(FIRST:COUNT_NODES))
+       IF (RING_AREA >= FOOTPRINT-COVERED) THEN
+          WEIGHT(FIRST:COUNT_NODES) = WEIGHT(FIRST:COUNT_NODES)*((FOOTPRINT-COVERED)/RING_AREA)
+          COVERED = FOOTPRINT
+          EXIT
+       END IF
+       COVERED = COVERED+RING_AREA
+    END DO
+    WEIGHT(1:COUNT_NODES) = WEIGHT(1:COUNT_NODES)/COVERED
+    SEEN(NODES(1:COUNT_NODES)) = .FALSE.
+  END SUBROUTINE PLUME_WEIGHTS
+
+  SUBROUTINE UPDATE_PLUMES_CALCULATED
+    USE MOD_PLUME_GRID
+# if defined (FABM)
+    USE MOD_FABM_DATA
+# endif
+    IMPLICIT NONE
+    REAL(SP), ALLOCATABLE :: PT(:,:), PS(:,:), RHO1_G(:,:), PFLUX_G(:,:), D_G(:)
+# if defined (ICESHELF)
+    REAL(SP), ALLOCATABLE :: DRAFT_G(:)
+# endif
+    INTEGER, ALLOCATABLE :: NODES(:)
+    REAL(SP), ALLOCATABLE :: WEIGHT(:)
+    LOGICAL, ALLOCATABLE :: SEEN(:)
+    ! Delay releases until all plumes have sampled the same ambient water.
+    TYPE RELEASE
+       INTEGER :: LAYER
+       INTEGER, ALLOCATABLE :: NODE(:)
+       REAL(SP), ALLOCATABLE :: FRACTION(:)
+       REAL(SP) :: VOLUME, HEAT, SALT
+# if defined (FABM)
+       REAL(SP), ALLOCATABLE :: TRACER(:)
+# endif
+    END TYPE RELEASE
+    TYPE(RELEASE), ALLOCATABLE :: OUTLET(:)
+    INTEGER :: II
+# if defined (FABM)
+    INTEGER :: NFAB
+    REAL(SP), ALLOCATABLE :: PTR(:,:,:)
+    NFAB = 0
+    IF (FABM_MODEL) THEN
+       NFAB = SIZE(FABM_ALL,3)
+       IF (.NOT.ALLOCATED(FABMPLM)) ALLOCATE(FABMPLM(0:MT,KB,NFAB))
+    END IF
+# endif
+
+    ! Only horizontal geometry and sigma coordinates are time independent.
+    ! Use the same current water depth as the equation of state.
+# if defined (MULTIPROCESSOR)
+    IF (PAR) THEN
+       ALLOCATE(PT(0:MGL,KB),PS(0:MGL,KB),RHO1_G(0:MGL,KB),D_G(0:MGL))
+       CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,T1,PT)
+       CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,S1,PS)
+       CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,RHO1,RHO1_G)
+       CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,D,D_G)
+# if defined (ICESHELF)
+       ALLOCATE(DRAFT_G(0:MGL))
+       CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,ZISF,DRAFT_G)
+# endif
 # if defined (FABM)
        IF (FABM_MODEL) THEN
-          PTRACER      =   FABMPLMDIS(II,:)
-       END IF 
+          ALLOCATE(PTR(0:MGL,KB,NFAB))
+          CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,FABM_ALL,PTR)
+       END IF
 # endif
-
-
-! =============================================================================
-!     End of initialization, the code will now run the plume part of the code
-!     if the volume flux is greater than zero, or continue otherwise.
-! =============================================================================
-       IF (RUN_PLUME) THEN
-! ---
-! Calculate the buoyancy flux based on input salt and temperature
-! --> Kjør noen tester for å se at den der faktisk funker som tiltenkt...
-! ---
-          PRESSURE = -GRAV_GN(INODE)*1.025_SP*(ZZ_G(INODE,INS)*D_G(INODE))*0.1_SP+PA_AIR(1) 
-
-! Temporarilly store the initial plume temperature and salinity as vectors so
-! that we can use the sea water density functions to estimate the plume density.
-          PTT      = PTEMP
-          PSS      = PSALT
-
-          SELECT CASE(SEA_WATER_DENSITY_FUNCTION)
-          CASE(SW_DENS1)
-            CALL FOFONOFF_MILLARD(PSS,PTT,PRESSURE,0.0_SP,PRHO)
-
-          CASE(SW_DENS2)
-            CALL DENS2G(PSS,PTT,PRHO)
-
-          CASE(SW_DENS3)      
-            CALL JACKET_MCDOUGALL(PSS,PTT,PRESSURE,PRHO)
-
-          CASE DEFAULT
-            CALL FATAL_ERROR("INVALID DENSITY FUNCTION SELECTED:",&
-           & "   "//TRIM(SEA_WATER_DENSITY_FUNCTION) )
-          END SELECT
-
-! --- 
-! Estimate the buoyancy flux
-! ---
-          SOURCE_BUOY = GRAV_GN(INODE)*(RHO1_G(INODE,INS)-PRHO(1))*SIZE(RHO1_G(INODE,:))/(SUM(RHO1_G(INODE,:))) * SOURCE_VOL
-          IF (SOURCE_MOM.LT.0) THEN
-             CALL FATAL_ERROR("INVALID MOMENTUM FLUX, MOD_PLUME DOES ",&
-             &"NOT SUPPORT SINKING PLUMES (AT THE MOMENT).")
-          END IF
-
-!===========================================================================
-! Buoyancy frequency, stolen from the gotm routine
-! ----
-          DO K=2,KBM1
-             NN(K)       = -GRAV_GN(INODE)*(RHO1_G(INODE,K-1)-RHO1_G(INODE,K))/(DZZ_G(INODE,K-1)*D_G(INODE))
-             IF (NN(K).LT.ZERO) THEN
-                NN(K)    = 0.0_SP
-             END IF
-             NN(K)       = SQRT(NN(K))
-          END DO
-          NN(1)          = 0.0_SP
-          NN(KB)         = 0.0_SP
-          PDEPTH         = DZZ_G(INODE,:)*D_G(INODE)
-
-!     Integrate from the input sigma layer, activate it
-          K              = INS  ! INPUT sigma layer
-
-!     Interaction between plume and surroundings
-          TEMPPF(K)      = SOURCE_VOL*PTEMP
-          SALTPF(K)      = SOURCE_VOL*PSALT
-
+    ELSE
+# endif
+       ALLOCATE(PT,SOURCE=T1)
+       ALLOCATE(PS,SOURCE=S1)
+       ALLOCATE(RHO1_G,SOURCE=RHO1)
+       ALLOCATE(D_G,SOURCE=D)
+# if defined (ICESHELF)
+       ALLOCATE(DRAFT_G,SOURCE=ZISF)
+# endif
 # if defined (FABM)
-          IF (FABM_MODEL) THEN
-             DO FAB = 1,IFABM
-                FABMPF(INS,FAB)   = SOURCE_VOL*PTRACER(FAB)
-             END DO
-          END IF
+       IF (FABM_MODEL) ALLOCATE(PTR,SOURCE=FABM_ALL)
+# endif
+# if defined (MULTIPROCESSOR)
+    END IF
 # endif
 
-          INIT_V = SOURCE_VOL
-          IF (PLUME_DIFFUSOR_ON) THEN
-! ===========================================================================
-!             Enhanced initial entrainment due to use of diffusors
-! ===========================================================================
-         ! Must change the source terms to account for enhanced entrainment
-         ! due to diffusors. We only account for the mixing due to the
-         ! momentum supplied by the tube
-         
-         ! To begin with (proof of concept): Look at diffusors pointing in
-         ! the same direction.
+    ALLOCATE(PFLUX_G(0:MGL,KB))
+    PFLUX_G = ZERO
+    IF (MSR) THEN
+       ALLOCATE(NODES(MGL),WEIGHT(MGL),SEEN(MGL),OUTLET(NUMPLM_GL))
+       SEEN = .FALSE.
+       DO II = 1,NUMPLM_GL
+          IF (QPLMDIS(II) > ZERO) CALL RISE(II,OUTLET(II))
+       END DO
+       DO II = 1,NUMPLM_GL
+          IF (QPLMDIS(II) > ZERO) CALL DISCHARGE(OUTLET(II))
+       END DO
+    END IF
 
-         ! For a given line of plumes: When will they coalesce?
-         ! Our answer:                 When they expand far enough to the
-         !                             sides, such that they grow into 
-         !                             each other.
-
-         ! Ps. We suspect that this routine is only valid for relatively 
-         ! small (ie. <6m) vertical displacements before they coalesce.
-! ============================================================================ 
-             TOT_PLUMES           = PLUME_DIFFUSOR_UP + PLUME_DIFFUSOR_DOWN
-             Rdiff                = PLUME_DIFFUSOR_RADIUS
-             Wdiff                = SOURCE_VOL/(TOT_PLUMES*Rdiff**2)
-
-             IF (Rdiff.GT.(PLUME_DIFFUSOR_DISTANCE/2)) THEN
-                CALL FATAL_ERROR("The diffusor radius is bigger than the diffusor&
-                &separation distance/2")
-             END IF
-         ! Diffusor source and momentum fluxes
-             DIFF_MOM  = Rdiff * Wdiff
-             DIFF_VOL  = Rdiff**2 * Wdiff
-
-         ! The buoyancy flux changes since the vertical velocity changes
-             DIFF_BUOY = Rdiff**2 * Wdiff * (SOURCE_BUOY/SOURCE_MOM**2)
-
-         ! We also need to update the plume temperature and salinity transport
-             PTF    = DIFF_VOL*PTEMP
-             PSF    = DIFF_VOL*PSALT
-
+# if defined (MULTIPROCESSOR)
+    IF (PAR) THEN
+       CALL ADEAL(MYID,MSRID,NPROCS,NXMAP,PS,SPLM)
+       CALL ADEAL(MYID,MSRID,NPROCS,NXMAP,PT,TPLM)
+       CALL ADEAL(MYID,MSRID,NPROCS,NXMAP,PFLUX_G,FLXPLM)
 # if defined (FABM)
-             IF (FABM_MODEL) THEN
-                ALLOCATE(PTRF(IFABM));    PTRF = ZERO
-                DO FAB = 1,IFABM
-                   PTRF(FAB)   = DIFF_VOL*PTRACER(FAB)
-                END DO
-             END IF
+       IF (FABM_MODEL) CALL ADEAL(MYID,MSRID,NPROCS,NXMAP,PTR,FABMPLM)
 # endif
-
-         ! Idea: Integrate these equations until they merge
-             K = INS
-             big: DO WHILE (.TRUE.)
-             ! Integrate until the diffusor plume radius is equal to half
-             ! the distance between the diffusors.
-
-             ! Perhaps smart to integrate with higher resolution since we expect
-             ! the diffusors to be more efficient than the "super plume"
-             K = K-1
-             ! Run the plume model
-             DO I = 1,10
-                Wn             = DIFF_VOL    + 2.0_SP*entcoef*DIFF_MOM*PDEPTH(K)/10.0_SP
-                Vn             = DIFF_MOM**4 + 2.0_SP*DIFF_BUOY*DIFF_VOL*PDEPTH(K)/10.0_SP
-                Fn             = DIFF_BUOY   - (NN(K)**2)*DIFF_VOL*PDEPTH(K)/10.0_SP
-                IF (ISNAN(Vn**(0.25_SP))) THEN
-                   EXIT big
-                END IF
-               
-                PSF         = PSF  + 2.0_SP*(entcoef*DIFF_MOM*PDEPTH(K)/10.0_SP)*PS(INODE,K)
-                PTF         = PTF  + 2.0_SP*(entcoef*DIFF_MOM*PDEPTH(K)/10.0_SP)*PT(INODE,K)
-
+       RETURN
+    END IF
+# endif
+    SPLM = PS
+    TPLM = PT
+    FLXPLM = PFLUX_G
 # if defined (FABM)
-                IF (FABM_MODEL) THEN
-                   DO FAB = 1,IFABM
-                      PTRF(FAB)  = PTRF(FAB) + 2.0_SP*(entcoef*DIFF_MOM*PDEPTH(K)/10.0_SP)*PTR(INODE,K,FAB)
-                   END DO
-                END IF
+    IF (FABM_MODEL) FABMPLM = PTR
 # endif
-               
-                PFLUX_G(INODE,INS) = PFLUX_G(INODE,INS) - 2.0_SP*entcoef*SOURCE_MOM*PDEPTH(K)/10.0_SP
-               
-                DIFF_VOL       = Wn
-                DIFF_MOM       = Vn**(0.25_SP)
-                DIFF_BUOY      = Fn
-                IF ((DIFF_VOL/DIFF_MOM).GT.(PLUME_DIFFUSOR_DISTANCE/2)) THEN
-                    EXIT big
-                END IF
-             END DO
-             END DO big
-         
-         ! Let these diffusor-plumes update the initial conditions
-             PTEMP    = PTF/DIFF_VOL
-             PSALT    = PSF/DIFF_VOL
 
+  CONTAINS
+
+    SUBROUTINE RISE(SOURCE_ID,RESULT)
+      IMPLICIT NONE
+      INTEGER, INTENT(IN) :: SOURCE_ID
+      TYPE(RELEASE), INTENT(OUT) :: RESULT
+      TYPE(PLUME_STATE) :: STATE
+      LOGICAL :: REACHED
+      INTEGER :: INODE, K, I, J, NUM_NODES
+      REAL(SP) :: DEPTH, GRAVITY, N2, LAYER_DZ, FOOTPRINT, RADIUS
+      REAL(SP) :: TEMP_FLUX, SALT_FLUX, ENTRAINED, VOLUME
 # if defined (FABM)
-             IF (FABM_MODEL) THEN
-                DO FAB = 1,IFABM
-                   PTRACER(FAB)  = PTRF(FAB)/DIFF_VOL
-                END DO
-             END IF
+      REAL(SP) :: TRACER_FLUX(NFAB)
 # endif
-         
-         ! The area of the big plume should be TOT_PLUMES times bigger than the small ones
-         ! Hence the radius should be SQRT(TOT_PLUMES) times bigger
-             Rdiff            = SQRT(TOT_PLUMES)*DIFF_VOL/DIFF_MOM
 
-         ! Now, assume that these plumes coalesce and form a perfect "superplume". This is
-         ! the new input for the plume model.
-             SOURCE_VOL       = (Rdiff**2)*DIFF_MOM**2/DIFF_VOL ! VOLsource  = r**2*w
-             SOURCE_MOM       = Rdiff*(DIFF_MOM**2/DIFF_VOL)    ! MOMsource  = rw
-             SOURCE_BUOY      = SOURCE_VOL*DIFF_BUOY/DIFF_VOL   ! BUOYsource = r**2*w*g'
-         
-         ! Update the initial temperature-, salinity- and tracer-flux.
-             TEMPPF(INS)   = SOURCE_VOL*PTEMP
-             SALTPF(INS)   = SOURCE_VOL*PSALT
-         
+      INODE = INODEPLM(SOURCE_ID)
+      K = KSIGPLM(SOURCE_ID)
+      IF (INODE < 1 .OR. INODE > MGL .OR. K < 1 .OR. K > KBM1) &
+           CALL FATAL_ERROR("Invalid plume source node or sigma layer")
+      IF (ART1_G(INODE) <= ZERO .OR. D_G(INODE) <= ZERO) &
+           CALL FATAL_ERROR("Plume requires positive cell area and water depth")
+      GRAVITY = GRAV_GN(INODE)
+      DEPTH = -ZZ_G(INODE,K)*D_G(INODE)
+# if defined (ICESHELF)
+      DEPTH = DEPTH+DRAFT_G(INODE)
+# endif
+      TEMP_FLUX = QPLMDIS(SOURCE_ID)*TPLMDIS(SOURCE_ID)
+      SALT_FLUX = QPLMDIS(SOURCE_ID)*SPLMDIS(SOURCE_ID)
 # if defined (FABM)
-             IF (FABM_MODEL) THEN
-                DO FAB = 1,IFABM
-                   FABMPF(INS,FAB)   = SOURCE_VOL*PTRACER(FAB)
-                END DO
-             END IF
+      IF (FABM_MODEL) TRACER_FLUX = QPLMDIS(SOURCE_ID)*FABMPLMDIS(SOURCE_ID,1:NFAB)
 # endif
-
-             K = INS
-          END IF                ! PLUME_DIFFUSOR
-          INIT_V = SOURCE_VOL   ! Storing the source volume flux for later
-
-! ======================================================================================
-!                         And then finally: The plume model
-! ======================================================================================
-!     Initialize stuff
-          ALLOCATE(RELEASENODES(1))
-          ALLOCATE(WEIGHT(1))
-          RELEASENODES(1)    = INODE
-          WEIGHT(1)          = 1.0_SP
-          AREA               = ART1_G(INODE)
-
-          DO WHILE (.TRUE.)
-             K               = K-1
-             radius          = SOURCE_VOL/SOURCE_MOM
-             PLUME_AREA      = PI*radius**2
-             
-             IF (PLUME_AREA.GT.AREA) THEN
-                I = 0
-                outer: DO WHILE (PLUME_AREA.GT.AREA)
-                  I = I+1
-                  inner: DO J = 1,NTSN_G(RELEASENODES(I))
-                    O = NBSN_G(RELEASENODES(I),J)
-
-                  ! To avoid storing the same node twice in the RELEASENODES list
-                    DO A = 1,SIZE(RELEASENODES)
-                       IF (RELEASENODES(A).EQ.O) THEN
-                          CYCLE inner
-                       END IF
-                    END DO
-
-                  ! Adjust the area 
-                    AREA         = AREA+ART1_G(O)
-
-                  ! Identify the nodes covering the rising plume, and store them
-                    ALLOCATE(TMP(SIZE(RELEASENODES)+1))
-                    TMP(1:SIZE(RELEASENODES))   = RELEASENODES
-                    TMP(SIZE(RELEASENODES)+1)   = O
-                    CALL MOVE_ALLOC(TMP,RELEASENODES)
-
-                  ! Do not stop storing more releasenodes until you cover the entire plume
-                    IF (AREA.GT.PLUME_AREA) THEN
-                       ALLOCATE(WEIGHT_TMP(SIZE(RELEASENODES)))
-                       WEIGHT_TMP(1:SIZE(WEIGHT)) = WEIGHT
-                       WEIGHT_TMP(SIZE(WEIGHT)+1:SIZE(RELEASENODES)) = (1-SUM(WEIGHT))/(SIZE(RELEASENODES)-SIZE(WEIGHT))
-                       CALL MOVE_ALLOC(WEIGHT_TMP, WEIGHT)
-                       EXIT outer
-                    END IF
-                  END DO inner
-
-                ! We got this far, thus all of the nodes in the last NBSN were used, and they should
-                ! get their fair share of the flux
-                  ALLOCATE(WEIGHT_TMP(SIZE(RELEASENODES)))
-                  WEIGHT_TMP = ART1_G(INODE)/PLUME_AREA
-                  CALL MOVE_ALLOC(WEIGHT_TMP, WEIGHT)
-                END DO outer
-             END IF
-        
-             IF ((ISNAN(SOURCE_MOM)).OR.(K.EQ.1)) THEN
-              ! Plume reached the top, releasing it there. (NB: Hydrostatically unstable...)
-                DO I = 1,SIZE(RELEASENODES)
-                   PFLUX_G(RELEASENODES(I),K) =  -SUM(PFLUX_G(RELEASENODES(I),:))+INIT_V*WEIGHT(I)
-                   PT(RELEASENODES(I),K)      =  (TEMPPF(K+1)/SOURCE_VOL)
-                   PS(RELEASENODES(I),K)      =  (SALTPF(K+1)/SOURCE_VOL)
-
-# if defined (FABM)
-                   IF (FABM_MODEL) THEN
-                      DO FAB = 1,IFABM
-                         PTR(RELEASENODES(I),K,FAB) = (FABMPF(K+1,FAB)/SOURCE_VOL)
-                      END DO
-                   END IF
-# endif
-
-                END DO
-                EXIT
-             END IF
-
-           ! Solving the plume model equations if the plume is still rising
-             Wn             = SOURCE_VOL    + 2.0_SP*entcoef*SOURCE_MOM*PDEPTH(K)
-             Vn             = SOURCE_MOM**4 + 2.0_SP*SOURCE_BUOY*SOURCE_VOL*PDEPTH(K)
-             Fn             = SOURCE_BUOY   - (NN(K)**2)*SOURCE_VOL*PDEPTH(K)
-         
-           ! Finding the flux og S,T and TRACER upwards from given sigma layer, thus accounting
-           ! for entrainment of matter from the sides.
-             SALTPF(K)   = SALTPF(K+1) + 2.0_SP*entcoef*SOURCE_MOM*PDEPTH(K)*PS(INODE,K)
-             TEMPPF(K)   = TEMPPF(K+1) + 2.0_SP*entcoef*SOURCE_MOM*PDEPTH(K)*PT(INODE,K)
-
-# if defined (FABM)
-             IF (FABM_MODEL) THEN
-                DO FAB = 1,IFABM
-                   FABMPF(K,FAB)   = FABMPF(K+1,FAB) + 2.0_SP*entcoef*SOURCE_MOM*PDEPTH(K)*PTR(INODE,K,FAB)
-                END DO
-             END IF
-# endif
-
-           ! Distribute the flux over the nodes influenced by the plume at every sigma layer
-             DO J = 1,SIZE(RELEASENODES)
-                PFLUX_G(RELEASENODES(J),K) = -2.0_SP*entcoef*SOURCE_MOM*PDEPTH(K)*WEIGHT(J)
-             END DO
-             
-           ! This is an "emergency solution" to kill the plume in the final stages of vertical
-           ! movement, when the plume theoretically can reach infinite radius... We therefore kill
-           ! it when it expands too fast, but then again we do not want to kill it if it spreads
-           ! fast for physical reasons... Should be improved in the future...
-           !  IF ((radius.gt.2).and.(((PI*((Wn/(Vn**(0.25_SP))))**2)/2.5_SP).GT.(PLUME_AREA))) THEN
-           !     Vn=-1
-           !  END IF
-             
-           ! If the plume buoyancy is negative, and the plume expands fast, then the plume is about to stop.
-           ! This part is hardcoded and ugly (perhaps a 20% increase over 1m rising is normal for plumes >5m?)
-           ! so it should be improved.
-           !  TMParea = PI*(Wn/Vn**0.25_SP)**2.0_SP
-           !  IF((Fn.LT.0).AND.((TMParea/1.2_SP).GT.PLUME_AREA)) THEN
-           !      VN=-1
-           !  END IF
-
-           ! Kill the plume if the rise-angle is too flat. Say that 15 degrees is sufficient to kill the plume?
-             radius_new     = Wn/Vn**0.25_SP
-             !write(*,*) 'radius_new', radius_new
-             !write(*,*) 'radius ', radius
-             
-             diff_rad       = radius_new-radius
-             
-             IF ((Fn.LT.O).AND.(diff_rad.GT.PDEPTH(K)*TAN(2.0_SP*PI*15/360))) THEN
-                Vn = -1
-                write(*,*) 'diff_rad = ', diff_rad
-             END IF
-
-           ! We update the plume parameters if the plume is still rising
-             SOURCE_MOM     = Vn**(0.25_SP) ! Momentum flux
-             SOURCE_VOL     = Wn            ! Volume flux
-             SOURCE_BUOY    = Fn            ! Buoyancy flux
-        
-             IF (.NOT.(ISNAN(SOURCE_MOM))) THEN
-                radius      = SOURCE_VOL/SOURCE_MOM ! Plume radius
-             END IF
-          END DO            ! THE "CORE" PLUME MODEL
-       END IF               ! RUN_PLUME
-      END DO                ! II
-      IF (RUN_PLUME) THEN
+      ! The source geometry determines only the initial jet count and radius.
+      IF (PLUME_DIFFUSOR_ON) THEN
+         STATE%JETS = PLUME_DIFFUSOR_UP+PLUME_DIFFUSOR_DOWN
+         RADIUS = PLUME_DIFFUSOR_RADIUS
+         IF (STATE%JETS < 1.0_SP .OR. RADIUS <= ZERO .OR. 2.0_SP*RADIUS > PLUME_DIFFUSOR_DISTANCE) &
+              CALL FATAL_ERROR("Invalid plume diffusor count, radius or spacing")
+      ELSE
+         IF (PIPE_RADIUS <= ZERO) CALL FATAL_ERROR("PIPE_RADIUS must be positive")
+         STATE%JETS = 1.0_SP
+         RADIUS = PIPE_RADIUS
       END IF
-      END IF                ! NUMPLM>0 (seems superfluous?)
-      END IF ! MSR
+      STATE%FLOW = QPLMDIS(SOURCE_ID)/STATE%JETS
+      STATE%ROOT_MOM = STATE%FLOW/RADIUS
+      STATE%BUOYANCY = SOURCE_BUOYANCY(SPLMDIS(SOURCE_ID),TPLMDIS(SOURCE_ID),DEPTH, &
+                                      GRAVITY,RHO1_G(INODE,K),STATE%FLOW)
 
-    ! Give each processor the results from the plume model
-      CALL ADEAL(MYID,MSRID,NPROCS,NXMAP,PS,SPLM)
-      CALL ADEAL(MYID,MSRID,NPROCS,NXMAP,PT,TPLM)
-      CALL ADEAL(MYID,MSRID,NPROCS,NXMAP,PFLUX_G,FLXPLM)
+      DO
+         FOOTPRINT = REAL(PI,SP)*STATE%JETS*(STATE%FLOW/STATE%ROOT_MOM)**2
+         CALL PLUME_WEIGHTS(INODE,FOOTPRINT,NODES,WEIGHT,SEEN,NUM_NODES)
+         IF (K == 1) EXIT
+         LAYER_DZ = DZZ_G(INODE,K-1)*D_G(INODE)
+         IF (LAYER_DZ <= ZERO) CALL FATAL_ERROR("Non-positive plume layer spacing")
+         N2 = MAX(0.0_SP,GRAVITY*(RHO1_G(INODE,K)-RHO1_G(INODE,K-1))/LAYER_DZ)
+         CALL ADVANCE_PLUME(STATE,LAYER_DZ,N2,PLUME_DIFFUSOR_DISTANCE,ENTRAINED,REACHED)
+         IF (.NOT.REACHED) EXIT
 
-    ! Tracer part
+         ! Subtract exactly the water and tracers taken from each cell.
+         DO I = 1,NUM_NODES
+            J = NODES(I)
+            VOLUME = ENTRAINED*WEIGHT(I)
+            PFLUX_G(J,K) = PFLUX_G(J,K)-VOLUME
+            TEMP_FLUX = TEMP_FLUX+VOLUME*PT(J,K)
+            SALT_FLUX = SALT_FLUX+VOLUME*PS(J,K)
 # if defined (FABM)
-      IF (FABM_MODEL) THEN
-         DO FAB = 1,IFABM
-            IF (MSR) THEN
-               ALLOCATE(PTR_TMP(0:MGL,KB))
-               PTR_TMP(:,:) = PTR(:,:,FAB)
-            END IF
-            CALL ADEAL(MYID,MSRID,NPROCS,NXMAP,PTR_TMP,FPLM_TMP)
-            FABMPLM(:,:,FAB) = FPLM_TMP(:,:)
-            IF (MSR) THEN
-               DEALLOCATE(PTR_TMP)
-            END IF
+            IF (FABM_MODEL) TRACER_FLUX = TRACER_FLUX+VOLUME*PTR(J,K,:)
+# endif
          END DO
-      END IF
-# endif
+         K = K-1
+      END DO
 
-  RETURN
+      RESULT%LAYER = K
+      RESULT%NODE = NODES(1:NUM_NODES)
+      RESULT%FRACTION = WEIGHT(1:NUM_NODES)
+      RESULT%VOLUME = STATE%JETS*STATE%FLOW
+      RESULT%HEAT = TEMP_FLUX
+      RESULT%SALT = SALT_FLUX
+# if defined (FABM)
+      IF (FABM_MODEL) RESULT%TRACER = TRACER_FLUX
+# endif
+    END SUBROUTINE RISE
+
+    SUBROUTINE DISCHARGE(RESULT)
+      TYPE(RELEASE), INTENT(IN) :: RESULT
+      INTEGER :: I, J, K
+      REAL(SP) :: OLD_FLUX, NEW_FLUX, PART
+      K = RESULT%LAYER
+      DO I = 1,SIZE(RESULT%NODE)
+         J = RESULT%NODE(I)
+         PART = RESULT%FRACTION(I)
+         OLD_FLUX = PFLUX_G(J,K)
+         NEW_FLUX = OLD_FLUX+PART*RESULT%VOLUME
+         ! FVCOM represents scalar transport as net flow times concentration.
+         IF (NEW_FLUX == ZERO) CALL FATAL_ERROR("Cancelling plume fluxes in one cell")
+         PT(J,K) = (OLD_FLUX*PT(J,K)+PART*RESULT%HEAT)/NEW_FLUX
+         PS(J,K) = (OLD_FLUX*PS(J,K)+PART*RESULT%SALT)/NEW_FLUX
+# if defined (FABM)
+         IF (FABM_MODEL) PTR(J,K,:) = (OLD_FLUX*PTR(J,K,:)+PART*RESULT%TRACER)/NEW_FLUX
+# endif
+         PFLUX_G(J,K) = NEW_FLUX
+      END DO
+    END SUBROUTINE DISCHARGE
   END SUBROUTINE UPDATE_PLUMES_CALCULATED
 END MODULE MOD_PLUME
+# endif

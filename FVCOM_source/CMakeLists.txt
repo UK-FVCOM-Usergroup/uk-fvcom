@@ -223,6 +223,12 @@ target_link_libraries(FVCOM_exe PRIVATE fvcom)
 # options
 
 
+option(ENABLE_PLUME_CALCULATED "Enable calculated plume discharge" OFF)
+if(ENABLE_PLUME_CALCULATED)
+  target_sources(fvcom PRIVATE mod_plume_grid.F mod_plume.F)
+  target_compile_definitions(fvcom PUBLIC PLUME PLUME_CALCULATED)
+endif()
+
 option(ENABLE_DOUBLE_PRECISION "Enable DOUBLE_PRECISION" OFF)
 if(ENABLE_DOUBLE_PRECISION)
   target_compile_definitions(fvcom PUBLIC DOUBLE_PRECISION)
