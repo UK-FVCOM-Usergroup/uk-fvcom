@@ -1,6 +1,7 @@
 ! Run with "make ENABLE_PLUME_CALCULATED=ON check-plume" in a clean
 ! hydrostatic FVCOM build. In an MPI build also run
-! "mpirun -n 2 ./plume_regression" to exercise the global mappings.
+! "mpirun -n 2 ./plume_regression" for shared nodes and
+! "mpirun -n 4 ./plume_regression" for a partitioned chain.
 program plume_regression
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use, intrinsic :: ieee_exceptions, only: ieee_set_halting_mode, ieee_invalid, ieee_divide_by_zero, ieee_overflow
@@ -8,7 +9,7 @@ program plume_regression
   use mod_plume
   use mod_plume_grid
 # if defined (MULTIPROCESSOR)
-  use mod_par, only: nmap, nxmap, ngid_x
+  use mod_par, only: nmap, nxmap, nlid_x
 # endif
   use eqs_of_state, only: dens1, dens2, dens3, dens2g
   implicit none
@@ -21,7 +22,6 @@ program plume_regression
   call mpi_init(ierr)
   call mpi_comm_rank(mpi_comm_world,rank,ierr)
   call mpi_comm_size(mpi_comm_world,nprocs,ierr)
-  if (nprocs > 2) error stop 'run with one or two ranks'
   myid = rank+1
   msrid = 1
   msr = myid == msrid
@@ -37,6 +37,13 @@ program plume_regression
   call ieee_set_halting_mode(ieee_divide_by_zero, .true.)
   call ieee_set_halting_mode(ieee_overflow, .true.)
   dbg_lvl = 0
+# if defined (MULTIPROCESSOR)
+  if (nprocs > 2) then
+     call partition_test
+     call mpi_finalize(ierr)
+     stop
+  end if
+# endif
   m = 3
   mt = m
   mgl = m
@@ -71,27 +78,20 @@ program plume_regression
   plume_diffusor_on = .false.
   plume_diffusor_distance = 0.0_sp
 # if defined (MULTIPROCESSOR)
-  ! Both ranks see the whole patch, but only rank 2 supplies the source
-  ! node to the master. Return all three nodes to both ranks.
+  ! Node 1 is shared. The last internal owner supplies its column.
   if (par) then
-     allocate(nmap(2),nxmap(2),ngid_x(0:m))
-     ngid_x = [0,1,2,3]
+     allocate(nmap(2),nxmap(2),nlid_x(0:m))
+     nlid_x = [0,1,2,3]
      do rank = 1,2
-        nmap(rank)%gsize = m
-        nmap(rank)%lsize = m
-        nmap(rank)%nsize = 3-rank
-        allocate(nmap(rank)%loc_2_gl(3-rank),nmap(rank)%loc_2_grid(3-rank))
-        nxmap(rank)%gsize = m
-        nxmap(rank)%lsize = m
         nxmap(rank)%nsize = m
-        allocate(nxmap(rank)%loc_2_gl(m),nxmap(rank)%loc_2_grid(m))
+        allocate(nxmap(rank)%loc_2_gl(m))
         nxmap(rank)%loc_2_gl = [1,2,3]
-        nxmap(rank)%loc_2_grid = [1,2,3]
      end do
-     nmap(1)%loc_2_gl = [2,3]
-     nmap(1)%loc_2_grid = [2,3]
+     nmap(1)%nsize = 3
+     nmap(2)%nsize = 1
+     allocate(nmap(1)%loc_2_gl(3),nmap(2)%loc_2_gl(1))
+     nmap(1)%loc_2_gl = [1,2,3]
      nmap(2)%loc_2_gl = [1]
-     nmap(2)%loc_2_grid = [1]
   end if
 # endif
 # if defined (ICESHELF)
@@ -136,15 +136,18 @@ program plume_regression
   if (abs(flxplm(1,kbm1-1)-expected) > 2.e-6_sp) error stop 'incorrect reduced gravity'
 
   ! Deliberately nonuniform neighbouring water and unequal cell areas.
-  art1_g(1:3) = [1.0_sp,20.0_sp,40.0_sp]
+  art1(1:3) = [1.0_sp,20.0_sp,40.0_sp]
+  call setup_plume_grid
   t1(2,:) = 5.0_sp
   s1(3,:) = 31.0_sp
   call run_case
   if (any(flxplm(1:3,1) <= 0.0_sp)) error stop 'missing neighbouring release'
   if (abs(flxplm(3,1)/flxplm(2,1)-2.0_sp) > 1.e-5_sp) error stop 'wrong ring weights'
-  art1_g = 0.01_sp
+  art1 = 0.01_sp
+  call setup_plume_grid
   call run_case  ! footprint exceeds the entire connected area
-  art1_g = art1
+  art1 = 10000.0_sp
+  call setup_plume_grid
 
   ! A stratified column must arrest a weak, initially buoyant jet.
   do layer = 1,kbm1
@@ -232,6 +235,147 @@ program plume_regression
   call mpi_finalize(ierr)
 # endif
 contains
+# if defined (MULTIPROCESSOR)
+  ! Compare every local cell, including stale copies, with a serial oracle.
+  ! Each rank has two unique owners, a shared node on its right and a halo
+  ! on its left. No rank sees the full chain. Sources lie on different ranks.
+  subroutine partition_test
+    integer, parameter :: levels(6) = [3,12,30,30,3,30]
+    integer :: p, i, j, step, lo, hi, g
+    integer, allocatable :: ids(:)
+    real(sp), allocatable :: truth(:,:,:,:)
+    real(sp) :: err(3), worst(3)
+    mgl = 2*nprocs
+    nt = 0
+    kb = 31
+    kbm1 = kb-1
+    numplm_gl = 2
+    sea_water_density_function = sw_dens2
+    plume_diffusor_on = .false.
+    plume_diffusor_distance = 0.0_sp
+    pipe_radius = 0.1_sp
+# if defined (FABM)
+    fabm_model = .false.
+# endif
+
+    ! Compute the reference locally before setting up the partitions.
+    par = .false.
+    serial = .true.
+    msr = .true.
+    m = mgl
+    mt = m
+    ids = [(i,i=1,m)]
+    call chain_grid(ids)
+    allocate(truth(mgl,kbm1,3,size(levels)))
+    do step = 1,size(levels)
+       ksigplm = levels(step)
+       call run_case
+       truth(:,:,1,step) = flxplm(1:m,1:kbm1)
+       truth(:,:,2,step) = tplm(1:m,1:kbm1)
+       truth(:,:,3,step) = splm(1:m,1:kbm1)
+    end do
+    if (any(truth(:,1,1,3) <= 0)) error stop 'test plume did not span the chain'
+    deallocate(t1,s1,rho1,art1,grav_n,d,zz,dzz,nbsn,ntsn,flxplm,tplm,splm)
+    deallocate(inodeplm,ksigplm,qplmdis,splmdis,tplmdis)
+# if defined (ICESHELF)
+    deallocate(zisf)
+# endif
+
+    par = .true.
+    serial = .false.
+    msr = myid == msrid
+    allocate(nmap(nprocs),nxmap(nprocs),nlid_x(0:mgl))
+    do p = 1,nprocs
+       lo = 2*p-1
+       hi = min(lo+2,mgl)
+       ids = [(i,i=lo,hi)]
+       nmap(p)%nsize = size(ids)
+       allocate(nmap(p)%loc_2_gl(size(ids)))
+       nmap(p)%loc_2_gl = ids
+       if (p > 1) ids = [ids,lo-1]
+       nxmap(p)%nsize = size(ids)
+       allocate(nxmap(p)%loc_2_gl(size(ids)))
+       nxmap(p)%loc_2_gl = ids
+    end do
+    ids = nxmap(myid)%loc_2_gl
+    m = nmap(myid)%nsize
+    mt = size(ids)
+    nlid_x = 0
+    nlid_x(ids) = [(i,i=1,mt)]
+    call chain_grid(ids)
+    ! Only MSR has forcing. Corrupt all copies to detect accidental use.
+    do j = 1,mt
+       if (owned_plume_node(ids(j)) == j) cycle
+       art1(j) = -1.0_sp
+       d(j) = -1.0_sp
+       t1(j,:) = -999.0_sp
+       s1(j,:) = -999.0_sp
+    end do
+    err = 0.0_sp
+    do step = 1,size(levels)
+       if (msr) ksigplm = levels(step)
+       call update_plumes_calculated
+       if (.not.all(ieee_is_finite(flxplm)) .or. .not.all(ieee_is_finite(tplm)) .or. &
+           .not.all(ieee_is_finite(splm))) error stop 'non-finite distributed plume'
+       do j = 1,mt
+          g = ids(j)
+          err(1) = max(err(1),maxval(abs(flxplm(j,1:kbm1)-truth(g,:,1,step))))
+          err(2) = max(err(2),maxval(abs(tplm(j,1:kbm1)-truth(g,:,2,step))))
+          err(3) = max(err(3),maxval(abs(splm(j,1:kbm1)-truth(g,:,3,step))))
+       end do
+    end do
+    call mpi_allreduce(err,worst,3,mpi_f,mpi_max,mpi_comm_world,ierr)
+    if (msr) print *, 'maximum flow, temperature, salinity differences',worst
+    if (any(worst > 64*epsilon(1.0_sp)*[1.0_sp,10.0_sp,40.0_sp])) error stop 'partition dependence'
+    if (msr) print *, 'distributed plume regression passed'
+  end subroutine partition_test
+
+  subroutine chain_grid(ids)
+    integer, intent(in) :: ids(:)
+    integer :: i,j,g,k
+    allocate(t1(0:mt,kb),s1(0:mt,kb),rho1(0:mt,kb),d(0:mt),grav_n(0:mt),art1(0:mt))
+    allocate(zz(0:mt,kb),dzz(0:mt,kb),ntsn(0:mt),nbsn(mt,2))
+# if defined (ICESHELF)
+    allocate(zisf(0:mt))
+    zisf = 0.0_sp
+# endif
+    d = 30.0_sp
+    grav_n = 9.81_sp
+    dzz = 1.0_sp/kbm1
+    do k = 1,kb
+       zz(:,k) = -(k-0.5_sp)/kbm1
+    end do
+    ntsn = 0
+    t1 = 8.0_sp
+    s1 = 34.0_sp
+    do i = 1,mt
+       g = ids(i)
+       ! Bound total chain area even when testing with many ranks.
+       art1(i) = (1.0_sp+0.125_sp*mod(g-1,8))*min(1.0_sp,8.0_sp/mgl)
+       t1(i,:) = 8.0_sp+0.05_sp*mod(g,16)
+       s1(i,:) = 34.0_sp+0.02_sp*mod(g,16)
+       do j = 1,mt
+          if (abs(ids(j)-g) /= 1) cycle
+          ntsn(i) = ntsn(i)+1
+          nbsn(i,ntsn(i)) = j
+       end do
+    end do
+    do k = 1,kb
+       call dens2g(s1(:,k),t1(:,k),rho1(:,k))
+    end do
+    numplm = merge(numplm_gl,0,msr)
+    allocate(inodeplm(numplm),ksigplm(numplm),qplmdis(numplm),splmdis(numplm),tplmdis(numplm))
+    if (msr) then
+       inodeplm = [3,mgl]
+       qplmdis = [0.05_sp,0.025_sp]
+       tplmdis = 8.0_sp
+       splmdis = 32.0_sp
+    end if
+    call setup_plume_grid
+    call plume_calculate_init
+  end subroutine chain_grid
+# endif
+
   subroutine run_case
     call update_plumes_calculated
     if (.not.all(ieee_is_finite(flxplm))) error stop 'non-finite flow'

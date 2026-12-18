@@ -69,7 +69,7 @@ MODULE MOD_PLUME
        REAL(SP) :: FLOW, ROOT_MOM, BUOYANCY, JETS
     END TYPE PLUME_STATE
 
-    PRIVATE :: PLUME_WEIGHTS, SOURCE_BUOYANCY, ADVANCE_PLUME
+    PRIVATE :: SOURCE_BUOYANCY, ADVANCE_PLUME
     CONTAINS
 
 !==============================================================================|
@@ -221,184 +221,144 @@ MODULE MOD_PLUME
     REACHED = .TRUE.
   END SUBROUTINE ADVANCE_PLUME
 
-  ! Fill complete rings of neighbouring control volumes. Share the
-  ! remaining footprint across the outer ring in proportion to cell area.
-  SUBROUTINE PLUME_WEIGHTS(INODE, FOOTPRINT, NODES, WEIGHT, SEEN, COUNT_NODES)
-    USE MOD_PLUME_GRID
-    IMPLICIT NONE
-    INTEGER, INTENT(IN) :: INODE
-    REAL(SP), INTENT(IN) :: FOOTPRINT
-    INTEGER, INTENT(OUT) :: NODES(:), COUNT_NODES
-    REAL(SP), INTENT(OUT) :: WEIGHT(:)
-    LOGICAL, INTENT(INOUT) :: SEEN(:)
-    INTEGER :: FIRST, LAST, I, J, NEIGHBOUR
-    REAL(SP) :: COVERED, RING_AREA
-
-    FIRST = 1
-    COUNT_NODES = 1
-    NODES(1) = INODE
-    SEEN(INODE) = .TRUE.
-    COVERED = ART1_G(INODE)
-    WEIGHT(1) = COVERED
-    DO WHILE (COVERED < FOOTPRINT)
-       LAST = COUNT_NODES
-       DO I = FIRST,LAST
-          DO J = 1,NTSN_G(NODES(I))
-             NEIGHBOUR = NBSN_G(NODES(I),J)
-             IF (NEIGHBOUR < 1 .OR. NEIGHBOUR > MGL) CYCLE
-             IF (SEEN(NEIGHBOUR)) CYCLE
-             IF (ART1_G(NEIGHBOUR) <= ZERO) CYCLE
-             SEEN(NEIGHBOUR) = .TRUE.
-             COUNT_NODES = COUNT_NODES+1
-             NODES(COUNT_NODES) = NEIGHBOUR
-             WEIGHT(COUNT_NODES) = ART1_G(NEIGHBOUR)
-          END DO
-       END DO
-       IF (COUNT_NODES == LAST) EXIT  ! All reachable nodes are included.
-       FIRST = LAST+1
-       RING_AREA = SUM(WEIGHT(FIRST:COUNT_NODES))
-       IF (RING_AREA >= FOOTPRINT-COVERED) THEN
-          WEIGHT(FIRST:COUNT_NODES) = WEIGHT(FIRST:COUNT_NODES)*((FOOTPRINT-COVERED)/RING_AREA)
-          COVERED = FOOTPRINT
-          EXIT
-       END IF
-       COVERED = COVERED+RING_AREA
-    END DO
-    WEIGHT(1:COUNT_NODES) = WEIGHT(1:COUNT_NODES)/COVERED
-    SEEN(NODES(1:COUNT_NODES)) = .FALSE.
-  END SUBROUTINE PLUME_WEIGHTS
-
   SUBROUTINE UPDATE_PLUMES_CALCULATED
     USE MOD_PLUME_GRID
 # if defined (FABM)
     USE MOD_FABM_DATA
 # endif
     IMPLICIT NONE
-    REAL(SP), ALLOCATABLE :: PT(:,:), PS(:,:), RHO1_G(:,:), PFLUX_G(:,:), D_G(:)
-# if defined (ICESHELF)
-    REAL(SP), ALLOCATABLE :: DRAFT_G(:)
+    INTEGER :: II, INODE, K, I, J, NUM, NFAB
+    INTEGER, ALLOCATABLE :: SOURCE(:,:), NODES(:), OUTLET(:)
+    REAL(SP), ALLOCATABLE :: FORCING(:,:), PATH(:,:,:), TRANSPORT(:,:), WEIGHT(:)
+    REAL(SP) :: VOLUME, OLD_FLUX, NEW_FLUX, PART
+# if defined (MULTIPROCESSOR)
+    INTEGER :: IERR
 # endif
-    INTEGER, ALLOCATABLE :: NODES(:)
-    REAL(SP), ALLOCATABLE :: WEIGHT(:)
-    LOGICAL, ALLOCATABLE :: SEEN(:)
-    ! Delay releases until all plumes have sampled the same ambient water.
-    TYPE RELEASE
-       INTEGER :: LAYER
-       INTEGER, ALLOCATABLE :: NODE(:)
-       REAL(SP), ALLOCATABLE :: FRACTION(:)
-       REAL(SP) :: VOLUME, HEAT, SALT
 # if defined (FABM)
-       REAL(SP), ALLOCATABLE :: TRACER(:)
+    REAL(SP), ALLOCATABLE :: BUFFER(:,:)
 # endif
-    END TYPE RELEASE
-    TYPE(RELEASE), ALLOCATABLE :: OUTLET(:)
-    INTEGER :: II
-# if defined (FABM)
-    INTEGER :: NFAB
-    REAL(SP), ALLOCATABLE :: PTR(:,:,:)
+
+    FLXPLM = 0.0_SP
+    TPLM = T1
+    SPLM = S1
     NFAB = 0
+# if defined (FABM)
     IF (FABM_MODEL) THEN
        NFAB = SIZE(FABM_ALL,3)
        IF (.NOT.ALLOCATED(FABMPLM)) ALLOCATE(FABMPLM(0:MT,KB,NFAB))
+       FABMPLM = FABM_ALL
     END IF
 # endif
+    IF (NUMPLM_GL == 0) RETURN
 
-    ! Only horizontal geometry and sigma coordinates are time independent.
-    ! Use the same current water depth as the equation of state.
-# if defined (MULTIPROCESSOR)
-    IF (PAR) THEN
-       ALLOCATE(PT(0:MGL,KB),PS(0:MGL,KB),RHO1_G(0:MGL,KB),D_G(0:MGL))
-       CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,T1,PT)
-       CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,S1,PS)
-       CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,RHO1,RHO1_G)
-       CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,D,D_G)
-# if defined (ICESHELF)
-       ALLOCATE(DRAFT_G(0:MGL))
-       CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,ZISF,DRAFT_G)
-# endif
-# if defined (FABM)
-       IF (FABM_MODEL) THEN
-          ALLOCATE(PTR(0:MGL,KB,NFAB))
-          CALL ACOLLECT(MYID,MSRID,NPROCS,NMAP,FABM_ALL,PTR)
-       END IF
-# endif
-    ELSE
-# endif
-       ALLOCATE(PT,SOURCE=T1)
-       ALLOCATE(PS,SOURCE=S1)
-       ALLOCATE(RHO1_G,SOURCE=RHO1)
-       ALLOCATE(D_G,SOURCE=D)
-# if defined (ICESHELF)
-       ALLOCATE(DRAFT_G,SOURCE=ZISF)
-# endif
-# if defined (FABM)
-       IF (FABM_MODEL) ALLOCATE(PTR,SOURCE=FABM_ALL)
-# endif
-# if defined (MULTIPROCESSOR)
-    END IF
-# endif
-
-    ALLOCATE(PFLUX_G(0:MGL,KB))
-    PFLUX_G = ZERO
+    ! MOD_FORCE stores the source list only on MSR. Share the small
+    ! forcing table, never the water columns of the whole domain.
+    ALLOCATE(SOURCE(2,NUMPLM_GL),FORCING(3+NFAB,NUMPLM_GL))
     IF (MSR) THEN
-       ALLOCATE(NODES(MGL),WEIGHT(MGL),SEEN(MGL),OUTLET(NUMPLM_GL))
-       SEEN = .FALSE.
        DO II = 1,NUMPLM_GL
-          IF (QPLMDIS(II) > ZERO) CALL RISE(II,OUTLET(II))
-       END DO
-       DO II = 1,NUMPLM_GL
-          IF (QPLMDIS(II) > ZERO) CALL DISCHARGE(OUTLET(II))
+          SOURCE(:,II) = [INODEPLM(II),KSIGPLM(II)]
+          FORCING(1:3,II) = [QPLMDIS(II),TPLMDIS(II),SPLMDIS(II)]
+# if defined (FABM)
+          IF (FABM_MODEL) FORCING(4:,II) = FABMPLMDIS(II,1:NFAB)
+# endif
        END DO
     END IF
-
 # if defined (MULTIPROCESSOR)
     IF (PAR) THEN
-       CALL ADEAL(MYID,MSRID,NPROCS,NXMAP,PS,SPLM)
-       CALL ADEAL(MYID,MSRID,NPROCS,NXMAP,PT,TPLM)
-       CALL ADEAL(MYID,MSRID,NPROCS,NXMAP,PFLUX_G,FLXPLM)
-# if defined (FABM)
-       IF (FABM_MODEL) CALL ADEAL(MYID,MSRID,NPROCS,NXMAP,PTR,FABMPLM)
-# endif
-       RETURN
+       CALL MPI_BCAST(SOURCE,SIZE(SOURCE),MPI_INTEGER,MSRID-1,MPI_COMM_WORLD,IERR)
+       CALL MPI_BCAST(FORCING,SIZE(FORCING),MPI_F,MSRID-1,MPI_COMM_WORLD,IERR)
     END IF
 # endif
-    SPLM = PS
-    TPLM = PT
-    FLXPLM = PFLUX_G
+
+    ! One owner integrates each source column. PATH holds footprint area
+    ! and signed volume per layer (negative intake, positive discharge).
+    ALLOCATE(PATH(2,KBM1,NUMPLM_GL),OUTLET(NUMPLM_GL))
+    PATH = 0.0_SP
+    DO II = 1,NUMPLM_GL
+       IF (FORCING(1,II) <= ZERO) CYCLE
+       IF (SOURCE(1,II) < 1 .OR. SOURCE(1,II) > MGL .OR. SOURCE(2,II) < 1 .OR. SOURCE(2,II) > KBM1) &
+            CALL FATAL_ERROR("Invalid plume source node or sigma layer")
+       INODE = OWNED_PLUME_NODE(SOURCE(1,II))
+       IF (INODE > 0) CALL RISE(II,INODE)
+    END DO
+# if defined (MULTIPROCESSOR)
+    IF (PAR) CALL MPI_ALLREDUCE(MPI_IN_PLACE,PATH,SIZE(PATH),MPI_F,MPI_SUM,MPI_COMM_WORLD,IERR)
+# endif
+
+    ! Accumulate on owned cells only. No discharge changes the ambient
+    ! water seen by another plume, even for overlapping footprints.
+    ALLOCATE(NODES(MT),WEIGHT(MT),TRANSPORT(2+NFAB,NUMPLM_GL))
+    TRANSPORT = 0.0_SP
+    DO II = 1,NUMPLM_GL
+       IF (FORCING(1,II) <= ZERO) CYCLE
+       OUTLET(II) = MAXLOC(PATH(2,:,II),DIM=1)
+       IF (PATH(2,OUTLET(II),II) <= ZERO) CALL FATAL_ERROR("Missing plume discharge")
+       CALL EXTEND_FOOTPRINT(II,SOURCE(1,II),MAXVAL(PATH(1,:,II)))
+       IF (OWNED_PLUME_NODE(SOURCE(1,II)) > 0) TRANSPORT(:,II) = FORCING(1,II)*FORCING(2:,II)
+       DO K = SOURCE(2,II),OUTLET(II)+1,-1
+          CALL PLUME_WEIGHTS(II,PATH(1,K,II),NODES,WEIGHT,NUM)
+          DO I = 1,NUM
+             J = NODES(I)
+             VOLUME = -PATH(2,K,II)*WEIGHT(I)
+             FLXPLM(J,K) = FLXPLM(J,K)-VOLUME
+             TRANSPORT(1,II) = TRANSPORT(1,II)+VOLUME*T1(J,K)
+             TRANSPORT(2,II) = TRANSPORT(2,II)+VOLUME*S1(J,K)
 # if defined (FABM)
-    IF (FABM_MODEL) FABMPLM = PTR
+             IF (FABM_MODEL) TRANSPORT(3:,II) = TRANSPORT(3:,II)+VOLUME*FABM_ALL(J,K,:)
+# endif
+          END DO
+       END DO
+    END DO
+# if defined (MULTIPROCESSOR)
+    IF (PAR) CALL MPI_ALLREDUCE(MPI_IN_PLACE,TRANSPORT,SIZE(TRANSPORT),MPI_F,MPI_SUM,MPI_COMM_WORLD,IERR)
+# endif
+
+    DO II = 1,NUMPLM_GL
+       IF (FORCING(1,II) <= ZERO) CYCLE
+       K = OUTLET(II)
+       CALL PLUME_WEIGHTS(II,PATH(1,K,II),NODES,WEIGHT,NUM)
+       DO I = 1,NUM
+          J = NODES(I)
+          PART = WEIGHT(I)
+          OLD_FLUX = FLXPLM(J,K)
+          NEW_FLUX = OLD_FLUX+PART*PATH(2,K,II)
+          IF (NEW_FLUX == ZERO) CALL FATAL_ERROR("Cancelling plume fluxes in one cell")
+          TPLM(J,K) = (OLD_FLUX*TPLM(J,K)+PART*TRANSPORT(1,II))/NEW_FLUX
+          SPLM(J,K) = (OLD_FLUX*SPLM(J,K)+PART*TRANSPORT(2,II))/NEW_FLUX
+# if defined (FABM)
+          IF (FABM_MODEL) FABMPLM(J,K,:) = (OLD_FLUX*FABMPLM(J,K,:)+PART*TRANSPORT(3:,II))/NEW_FLUX
+# endif
+          FLXPLM(J,K) = NEW_FLUX
+       END DO
+    END DO
+    CALL EXCHANGE_PLUME(FLXPLM,TPLM,SPLM)
+# if defined (FABM) && defined (MULTIPROCESSOR)
+    IF (PAR .AND. FABM_MODEL) THEN
+       ALLOCATE(BUFFER(0:MT,KB))
+       DO I = 1,NFAB
+          BUFFER = FABMPLM(:,:,I)
+          CALL EXCHANGE_PLUME(BUFFER)
+          FABMPLM(:,:,I) = BUFFER
+       END DO
+    END IF
 # endif
 
   CONTAINS
 
-    SUBROUTINE RISE(SOURCE_ID,RESULT)
-      IMPLICIT NONE
-      INTEGER, INTENT(IN) :: SOURCE_ID
-      TYPE(RELEASE), INTENT(OUT) :: RESULT
+    SUBROUTINE RISE(ID,INODE)
+      INTEGER, INTENT(IN) :: ID, INODE
       TYPE(PLUME_STATE) :: STATE
       LOGICAL :: REACHED
-      INTEGER :: INODE, K, I, J, NUM_NODES
-      REAL(SP) :: DEPTH, GRAVITY, N2, LAYER_DZ, FOOTPRINT, RADIUS
-      REAL(SP) :: TEMP_FLUX, SALT_FLUX, ENTRAINED, VOLUME
-# if defined (FABM)
-      REAL(SP) :: TRACER_FLUX(NFAB)
-# endif
+      INTEGER :: K
+      REAL(SP) :: DEPTH, GRAVITY, N2, LAYER_DZ, RADIUS, ENTRAINED
 
-      INODE = INODEPLM(SOURCE_ID)
-      K = KSIGPLM(SOURCE_ID)
-      IF (INODE < 1 .OR. INODE > MGL .OR. K < 1 .OR. K > KBM1) &
-           CALL FATAL_ERROR("Invalid plume source node or sigma layer")
-      IF (ART1_G(INODE) <= ZERO .OR. D_G(INODE) <= ZERO) &
+      K = SOURCE(2,ID)
+      IF (ART1(INODE) <= ZERO .OR. D(INODE) <= ZERO) &
            CALL FATAL_ERROR("Plume requires positive cell area and water depth")
-      GRAVITY = GRAV_GN(INODE)
-      DEPTH = -ZZ_G(INODE,K)*D_G(INODE)
+      GRAVITY = GRAV_N(INODE)
+      DEPTH = -ZZ(INODE,K)*D(INODE)
 # if defined (ICESHELF)
-      DEPTH = DEPTH+DRAFT_G(INODE)
-# endif
-      TEMP_FLUX = QPLMDIS(SOURCE_ID)*TPLMDIS(SOURCE_ID)
-      SALT_FLUX = QPLMDIS(SOURCE_ID)*SPLMDIS(SOURCE_ID)
-# if defined (FABM)
-      IF (FABM_MODEL) TRACER_FLUX = QPLMDIS(SOURCE_ID)*FABMPLMDIS(SOURCE_ID,1:NFAB)
+      DEPTH = DEPTH+ZISF(INODE)
 # endif
       ! The source geometry determines only the initial jet count and radius.
       IF (PLUME_DIFFUSOR_ON) THEN
@@ -411,66 +371,25 @@ MODULE MOD_PLUME
          STATE%JETS = 1.0_SP
          RADIUS = PIPE_RADIUS
       END IF
-      STATE%FLOW = QPLMDIS(SOURCE_ID)/STATE%JETS
+      STATE%FLOW = FORCING(1,ID)/STATE%JETS
       STATE%ROOT_MOM = STATE%FLOW/RADIUS
-      STATE%BUOYANCY = SOURCE_BUOYANCY(SPLMDIS(SOURCE_ID),TPLMDIS(SOURCE_ID),DEPTH, &
-                                      GRAVITY,RHO1_G(INODE,K),STATE%FLOW)
+      STATE%BUOYANCY = SOURCE_BUOYANCY(FORCING(3,ID),FORCING(2,ID),DEPTH, &
+                                      GRAVITY,RHO1(INODE,K),STATE%FLOW)
 
       DO
-         FOOTPRINT = REAL(PI,SP)*STATE%JETS*(STATE%FLOW/STATE%ROOT_MOM)**2
-         CALL PLUME_WEIGHTS(INODE,FOOTPRINT,NODES,WEIGHT,SEEN,NUM_NODES)
+         PATH(1,K,ID) = REAL(PI,SP)*STATE%JETS*(STATE%FLOW/STATE%ROOT_MOM)**2
          IF (K == 1) EXIT
-         LAYER_DZ = DZZ_G(INODE,K-1)*D_G(INODE)
+         LAYER_DZ = DZZ(INODE,K-1)*D(INODE)
          IF (LAYER_DZ <= ZERO) CALL FATAL_ERROR("Non-positive plume layer spacing")
-         N2 = MAX(0.0_SP,GRAVITY*(RHO1_G(INODE,K)-RHO1_G(INODE,K-1))/LAYER_DZ)
+         N2 = MAX(0.0_SP,GRAVITY*(RHO1(INODE,K)-RHO1(INODE,K-1))/LAYER_DZ)
          CALL ADVANCE_PLUME(STATE,LAYER_DZ,N2,PLUME_DIFFUSOR_DISTANCE,ENTRAINED,REACHED)
          IF (.NOT.REACHED) EXIT
 
-         ! Subtract exactly the water and tracers taken from each cell.
-         DO I = 1,NUM_NODES
-            J = NODES(I)
-            VOLUME = ENTRAINED*WEIGHT(I)
-            PFLUX_G(J,K) = PFLUX_G(J,K)-VOLUME
-            TEMP_FLUX = TEMP_FLUX+VOLUME*PT(J,K)
-            SALT_FLUX = SALT_FLUX+VOLUME*PS(J,K)
-# if defined (FABM)
-            IF (FABM_MODEL) TRACER_FLUX = TRACER_FLUX+VOLUME*PTR(J,K,:)
-# endif
-         END DO
+         PATH(2,K,ID) = -ENTRAINED
          K = K-1
       END DO
-
-      RESULT%LAYER = K
-      RESULT%NODE = NODES(1:NUM_NODES)
-      RESULT%FRACTION = WEIGHT(1:NUM_NODES)
-      RESULT%VOLUME = STATE%JETS*STATE%FLOW
-      RESULT%HEAT = TEMP_FLUX
-      RESULT%SALT = SALT_FLUX
-# if defined (FABM)
-      IF (FABM_MODEL) RESULT%TRACER = TRACER_FLUX
-# endif
+      PATH(2,K,ID) = STATE%JETS*STATE%FLOW
     END SUBROUTINE RISE
-
-    SUBROUTINE DISCHARGE(RESULT)
-      TYPE(RELEASE), INTENT(IN) :: RESULT
-      INTEGER :: I, J, K
-      REAL(SP) :: OLD_FLUX, NEW_FLUX, PART
-      K = RESULT%LAYER
-      DO I = 1,SIZE(RESULT%NODE)
-         J = RESULT%NODE(I)
-         PART = RESULT%FRACTION(I)
-         OLD_FLUX = PFLUX_G(J,K)
-         NEW_FLUX = OLD_FLUX+PART*RESULT%VOLUME
-         ! FVCOM represents scalar transport as net flow times concentration.
-         IF (NEW_FLUX == ZERO) CALL FATAL_ERROR("Cancelling plume fluxes in one cell")
-         PT(J,K) = (OLD_FLUX*PT(J,K)+PART*RESULT%HEAT)/NEW_FLUX
-         PS(J,K) = (OLD_FLUX*PS(J,K)+PART*RESULT%SALT)/NEW_FLUX
-# if defined (FABM)
-         IF (FABM_MODEL) PTR(J,K,:) = (OLD_FLUX*PTR(J,K,:)+PART*RESULT%TRACER)/NEW_FLUX
-# endif
-         PFLUX_G(J,K) = NEW_FLUX
-      END DO
-    END SUBROUTINE DISCHARGE
   END SUBROUTINE UPDATE_PLUMES_CALCULATED
 END MODULE MOD_PLUME
 # endif
