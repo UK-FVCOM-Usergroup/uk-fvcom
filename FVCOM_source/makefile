@@ -174,7 +174,7 @@ tarfile:
 #--------------------------------------------------------------------------
 
 clean:
-		/bin/rm -f *.o *.mod *.f90 plume_regression
+		/bin/rm -f *.o *.mod *.f90 plume_regression plume_replay
 
 clobber:	
 		make clean
@@ -232,7 +232,7 @@ endif
 ifeq ($(ENABLE_PLUME_CALCULATED),ON)
 override CPPARGS += -DPLUME -DPLUME_CALCULATED
 endif
-mod_plume_grid.o: mod_main.o mod_utils.o mod_par.o
+mod_plume_grid.o: mod_main.o mod_utils.o mod_par.o mod_wd.o
 mod_plume.o: mod_plume_grid.o eqs_of_state.o mod_fabm_data.o
 mod_force.o internal_step.o namelist.o fvcom.o: mod_plume.o
 
@@ -241,3 +241,8 @@ check-plume: $(filter-out fvcom.o,$(FVCOM_OBJS))
 	$(CPP) $(CPPARGS) testing/plume/regression.F > plume_regression.f90
 	$(FC) $(FFLAGS) $(INCS) $(LDFLAGS) plume_regression.f90 $^ $(LIBS) -o plume_regression
 	./plume_regression
+
+# Offline diagnostic for fvtools.plot.plume. Uses the same compiled physics.
+plume_replay: testing/plume/replay.F $(filter-out fvcom.o,$(FVCOM_OBJS))
+	$(CPP) $(CPPARGS) $< > plume_replay.f90
+	$(FC) $(FFLAGS) $(INCS) $(LDFLAGS) plume_replay.f90 $(filter %.o,$^) $(LIBS) -o $@

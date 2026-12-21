@@ -37,7 +37,7 @@ the first metre. Their combined entrainment must equal that of three
 individual jets over that metre and two over the next. With wide spacing
 all four jets remain separate.
 
-## Distributed calculation
+## Distributed MTT calculation
 
 The source owner integrates the vertical profile with `ADVANCE_PLUME`.
 Other ranks need only the footprint area and signed volume at each level.
@@ -59,11 +59,21 @@ order can affect the last digits of scalar concentrations. The vertical
 profile of a single source remains sequential. Overhead depends on source
 count, boundary size and how often a previously unseen ring is needed.
 
-## Interpretation
+## MTT interpretation
 
-The vertical solver retains the original MTT entrainment coefficient (0.07)
-and pipe convention (initial square root of momentum flux equal to flow
-divided by radius). Each step spans adjacent layer centres. The plume releases
+The solver uses the uniform profile of Morton, Taylor & Turner (1956),
+equation (3), with fluxes integrated over the full circular cross-section.
+For each jet, Q is the discharge (m^3/s), M = Q*u the kinematic momentum
+flux (m^4/s^2), and B = Q*g' the buoyancy flux (m^4/s^3). With radius b,
+
+    M = Q^2/(pi*b^2)       area = Q^2/M
+    dQ/dz = 2*0.07*sqrt(pi*M)
+    d(M^2)/dz = 2*B*Q
+    dB/dz = -N^2*Q
+
+Previously ROOT_MOM = Q/b = sqrt(pi*M), so its fourth power required
+a factor pi^2 in the momentum increment. Using M directly avoids that
+scaling. Each step spans adjacent layer centres. The plume releases
 at the last centre reachable with positive momentum. The model does not
 resolve overshoot and fallback to neutral buoyancy between layers.
 
@@ -75,3 +85,218 @@ continues from that height. It does not resolve downward jet trajectories.
 The horizontal distribution approximates the footprint with rings of
 neighbouring control volumes. Review real discharge and stratification
 profiles before using the predicted rise heights for operational work.
+
+## Lagrangian plume for water discharges
+
+Build with `ENABLE_PLUME_CALCULATED=ON`. Edit the existing
+`&NML_PLUME_CALCULATED` block in the run namelist, for example
+
+```fortran
+ PLUME_CALCULATE_ON = .TRUE.,
+ PLUME_MODEL = 'lagrangian',
+ PLUME_DIFFUSOR_ON = .FALSE.,
+ LAGRANGIAN_MAX_SD = 350.,
+```
+
+The model name is case-sensitive. The default remains `MTT`.
+The selection applies to all calculated sources.
+By default a positive discharge starts vertically upward at the specified
+sigma layer centre with the flow rate from `plume_flux`. Zero and negative
+discharges are inactive. No Python dependency or extra forcing variables
+are required.
+
+### Radius per pipe (patch 09)
+
+Specify a positive `PIPE_RADIUS` in metres in each `&NML_PLUME` block in
+`PLUME_INFO_FILE`. Both `MTT` and `lagrangian` use the local pipe radius.
+With prescribed velocity this sets the discharge and initial diameter.
+With prescribed discharge it sets the initial speed. The Lagrangian plume
+path limit in metres also scales with the individual diameter.
+
+A legacy `PIPE_RADIUS` in `&NML_PLUME_CALCULATED` applies only to pipes
+with an omitted radius. Remove that line when all pipes have a radius
+in the source file. Missing radii without a fallback and nonpositive
+or nonfinite pipe radii cause an input error. Diffuser ports retain
+`PLUME_DIFFUSOR_RADIUS` in the run namelist.
+
+### Pipe velocity and height above the bed
+
+With `lagrangian` and the diffuser disabled, the file named by
+`PLUME_INFO_FILE` in `&NML_PLUME_TYPE` can specify a different fixed
+velocity vector and height for each pipe. Replace the example NetCDF
+name, path and global node with values from your case.
+
+```fortran
+&NML_PLUME
+ PLUME_NAME = 'pipe1',
+ PLUME_FILE = 'plume.nc',
+ PLUME_GRID_LOCATION = 1234,
+ PIPE_RADIUS = 0.10,
+ PLUME_U = 1.2,
+ PLUME_V = 0.0,
+ PLUME_W = 0.3,
+ PLUME_F = 2.5,
+/
+```
+
+The pipe centre is f metres above the local seabed. A positive `PLUME_F`
+replaces `PLUME_SIGMA_LAYER`. The owner computes depth D(t) - f at each
+model update and locates the containing layer using the sigma interfaces.
+There is no rounding to the layer centre. An active pipe requires
+0 < f < D(t). An exposed pipe stops the run with an error.
+
+U, V and W are the actual water velocity in m/s in the FVCOM frame.
+U and V follow the model x and y axes (east and north for a spherical
+grid). W is positive upward, zero for a horizontal pipe and negative
+downward. The reference is the fixed grid, with no addition of ambient
+current at the nozzle. Omitted components default to zero. Provide a
+nonzero vector. Each `PIPE_RADIUS` is measured normal to the jet.
+
+    Q0 = pi * PIPE_RADIUS**2 * sqrt(U**2 + V**2 + W**2)
+
+At 0.10 m radius the example has Q0 = 0.03886 m³/s when active.
+A positive `plume_flux` activates the full prescribed velocity. Zero or
+negative values turn the source off. The positive magnitude is ignored.
+Temperature, salinity and any tracer concentrations come from the file.
+The effective Q0 is used for both entrainment calculations and FVCOM
+source budgets. To retain time-varying discharge for another source,
+omit `PLUME_U`, `PLUME_V`, `PLUME_W` and `PLUME_F`, keep `PIPE_RADIUS`
+and supply the original `PLUME_SIGMA_LAYER`.
+
+Rebuild all objects after patch 09 because the Fortran source type changed.
+Regression cases cover horizontal flow, both signs of vertical velocity,
+changing water depth, bed contact, switching off, mixed source types and
+partition crossings. At 1.2 m/s, two pipes of radius 0.10 and 0.20 m
+must deliver 37.70 and 150.80 L/s. With a ten-diameter limit the neutral
+jets travel 2 and 4 m, respectively.
+
+With `PLUME_DIFFUSOR_ON`, supply an integer `PLUME_DIFFUSOR_UP` of at least
+one, zero `PLUME_DIFFUSOR_DOWN`, port radius `PLUME_DIFFUSOR_RADIUS` and
+centre spacing `PLUME_DIFFUSOR_DISTANCE` (metres). The ports share Q0
+equally and follow one representative trajectory. At contact (2b reaches
+the spacing) combine into a single jet preserving total volume, scalar and
+momentum flux. This FVCOM approximation omits individual port positions,
+horizontal and downward nozzles, and interaction between separate sources.
+
+### Equations and numerical limits
+
+The Lagrangian model uses the Boussinesq approximation for a water jet.
+It follows the entrainment approach of Lee and Cheung (1990) with the
+shear formulation of Jirka (2004).
+The instantaneous trajectory uses a snapshot of the flow. With n identical
+ports, total volume flux Q, velocity v (up positive), speed V, local
+horizontal current a augmented by zero vertical velocity, and C = T or S,
+
+    v0 = (0,0,Q0/(n*pi*r0²)) or the prescribed pipe velocity
+    b = sqrt(Q/(n*pi*V))
+    dx/dt = v                         ds/dt = V
+    dQ/dt = E                         d(Q*C)/dt = E*Cambient
+    d(Q*v)/dt = E*a + (0,0,Q*g')
+    g' = g*(rho_ambient-rho_plume)/rho_ambient
+
+The constant element length/speed ratio cancels when converting the
+Lagrangian element balances to volume fluxes. LAGRANGIAN_RATE takes the maximum
+of shear and projected-area entrainment, including expansion and curvature.
+The shear law uses alpha_j = 0.057 and alpha_Fr = 0.544.
+FVCOM evaluates both densities at layer-centre pressure. Time steps limit
+travel relative to radius and cell size and volume increase to 5 percent.
+Fluxes use explicit integration with trapezoidal position updates. The
+model omits bubbles, droplets, dissolution and ambient vertical advection.
+
+The first neutral crossing following reversal of vertical momentum ends the
+near field. This is resolved to a cell, and the plume can rise above its
+release layer. Other end points are the free surface, bed, speed below
+1e-5 m/s, 50000 steps or the path length limit. The latter is measured in
+initial pipe or port diameters. A 0.1 m radius and 350 diameters allow 70 m
+along the curved trajectory, potentially far less in vertical rise.
+Inspect DBG_SBR output on the owning rank for the termination reason,
+global node, layer, distance, discharge and velocity. Vary the length limit
+before interpreting a release as a physical intrusion.
+
+### FVCOM coupling and checks
+
+The current is the mean of adjacent element U,V values in the local layer.
+The owner integrates within a node and layer. At each change MPI shares
+the state, including the remaining horizontal offset and physical depth.
+This uses one reduction per segment plus any footprint exchanges. Sources
+are processed in sequence. A greedy walk chooses a closer adjacent node
+using metric offsets or a local spherical approximation. It can stay at
+the boundary of the mesh. There is no shoreline reflection or dry-cell
+routing. Use persistently wet domains.
+
+The centre cell sets the trajectory's water properties. Each segment
+withdraws entrained water over rings around its centre using the final
+cross section Q/V. The actual distributed withdrawals determine the
+outlet loads. The source plus those loads return through FLXPLM, TPLM,
+SPLM and the existing optional tracer path. The horizontal
+momentum changes the trajectory only. There is no explicit reaction force
+or terminal jet momentum source in the FVCOM velocity equations.
+Overlapping intakes and outlets use the existing net-flux interface.
+Exact cancellation with a residual scalar load cannot be represented.
+
+The regression checks calm rise, the analytical neutral-jet dilution,
+path limit, port merging, reversed and rotated crossflow, a stratified
+turn and return, zero flow, volume and scalar budgets, and serial versus
+distributed results with nonuniform ambient properties. Before scientific
+use, compare measured or reference rise, displacement and dilution and
+test vertical and horizontal grid sensitivity in a site case.
+
+### Terminal section for lagrangian
+
+The release centre is the final node plus the remaining horizontal offset.
+The outlet is a circular disc normal to the terminal velocity. The radius
+is sqrt(Q / (pi max(speed, 1e-5 m/s))). The combined area represents all
+jets even if they are still separate when the near field ends. Individual
+port positions are unresolved. For a zero velocity the disc is horizontal.
+For a nonzero velocity its vertical half-extent is radius times horizontal
+speed divided by speed. A vertical plume therefore releases at one physical
+elevation, which can correspond to different layer numbers at different nodes.
+
+Each receiving volume is a prism over the nodal control area. Its horizontal
+pieces follow the triangle vertex, edge midpoints and centroid used by
+CELL_AREA. The vertical bounds are the local sigma interfaces at EL + Z*D.
+Spherical coordinates are projected locally into metres. The solver clips
+the disc in its own plane against these faces, then integrates circular arcs
+and chords. A horizontal disc on an internal sigma interface goes into the
+deeper layer. A disc lying along a shared vertical face splits equally.
+
+A surface or bed overshoot is clamped at the terminal node. Only submerged
+overlap contributes. WET_DRY builds also exclude dry receiving nodes. If
+the entire disc misses the mesh the last wet column receives its vertical
+profile. No coastal reflection or rerouting around land is modelled.
+
+Node owners compute local overlaps and normalize by the global wet area.
+The MPI search extends the existing connected rings to cover the section.
+Each occupied node-layer pair gets the same fraction of the volume, heat,
+salt and optional tracer loads. FLXPLM includes the negative intake as well
+as the positive release. MTT retains its single release layer and existing
+ring weighting. Both models now sum the small scalar load table in double
+precision, accounting for the withdrawals stored in the FVCOM flux array.
+
+No additional namelist entries are needed. The regression includes a
+two-owner triangular mesh, unequal water depths, a known circular segment,
+an inclined section, a coincident face, a shifted free surface, clipping
+at both boundaries, an off-grid section and a coupled volume and tracer test.
+
+## Offline sections in fvtools
+
+Run `make ENABLE_PLUME_CALCULATED=ON plume_replay` in FVCOM_source with
+the usual site flags and the same grid type and precision as the simulation.
+Use a clean build when changing compile options. Run the executable directly
+without mpirun. It uses a single serial submesh even in an MPI build.
+`plume_replay --grid` reports which coordinates fvtools should send.
+
+The Python caller prepares one wet, ice-free snapshot and one source on stdin.
+The executable calls UPDATE_PLUMES_CALCULATED with an optional output unit.
+Normal time steps omit this argument and write no diagnostic stream.
+Each POINT contains the local node, layer, incremental x and y offsets (m),
+depth (m), single-jet radius (m), total flow (m³/s) and active jet count.
+MTT reports reached layer centres. The Lagrangian model reports the nozzle and
+each completed step. END records the actual local outlet node, layer and
+termination criterion. The Python reader maps nodes back to global IDs.
+END describes the trajectory centre only. Protocol 1 supplies adjacency
+without triangle connectivity, so its diagnostic run uses the central
+column for the terminal vertical distribution. Use the full FVCOM mesh
+for the spatial release weights.
+This interface diagnoses the trajectory. No computed fluxes feed back
+into the result files.

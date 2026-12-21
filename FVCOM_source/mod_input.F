@@ -917,10 +917,18 @@ CONTAINS
 
        ALLOCATE(PLUMES(PLUME_NUMBER))
 
-       ! Read River Namelists...
+       ! Read each source independently, including omitted components.
        ios = 0
        i = 0
-       DO 
+       DO
+# if defined (PLUME_CALCULATED)
+          PIPE_RADIUS = PIPE_RADIUS_UNSET
+          PLUME_F = -1._SP
+          PLUME_U = 0._SP
+          PLUME_V = 0._SP
+          PLUME_W = 0._SP
+          PLUME_SIGMA_LAYER = -1
+# endif
           READ(UNIT=PLUMENMLUNIT, NML=NML_PLUME,IOSTAT=ios)
 
           if (IOS /= 0 ) exit
@@ -931,6 +939,11 @@ CONTAINS
           PLUMES(i)%FILE=PLUME_FILE
           PLUMES(i)%LOCATION=PLUME_GRID_LOCATION
           PLUMES(i)%SIGLAYER=PLUME_SIGMA_LAYER
+# if defined (PLUME_CALCULATED)
+          PLUMES(i)%RADIUS=PIPE_RADIUS
+          PLUMES(i)%HEIGHT=PLUME_F
+          PLUMES(i)%VELOCITY=[PLUME_U,PLUME_V,PLUME_W]
+# endif
        END DO
 
        IF(I .NE. PLUME_NUMBER) THEN

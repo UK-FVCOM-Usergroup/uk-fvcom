@@ -1962,7 +1962,14 @@ CONTAINS
           WRITE(IPT,*) "Plume File ="//TRIM(PLUMES(i)%FILE)
           WRITE(IPT,*) "Plume Name ="//trim(PLUMES(i)%NAME)
           WRITE(IPT,*) "Plume Location    = ",PLUMES(i)%LOCATION
-          WRITE(IPT,*) "Plume Sigma Layer = ",PLUMES(i)%SIGLAYER 
+# if defined (PLUME_CALCULATED)
+          IF (.NOT.PLUME_DIFFUSOR_ON) WRITE(IPT,*) "Pipe radius (m) = ",PLUMES(I)%RADIUS
+          IF (PLUMES(I)%HEIGHT > 0) THEN
+             WRITE(IPT,*) "Plume f (m), u v w (m/s) = ",PLUMES(I)%HEIGHT,PLUMES(I)%VELOCITY
+             CYCLE
+          END IF
+# endif
+          WRITE(IPT,*) "Plume Sigma Layer = ",PLUMES(i)%SIGLAYER
           WRITE(IPT,*)"============================="
        END DO
     END IF
@@ -1991,8 +1998,12 @@ CONTAINS
                   & "YOU SPECIFIED NODE NUMBER: "//chr)
           END IF
 
-       ! CHECK THE RELEASE SIGMA LAYER  OF EACH PLUME
-       ! COUNT THE NUMBER THAT BELONG TO EACH PROCESSOR
+       ! A prescribed pipe height replaces the sigma layer.
+# if defined (PLUME_CALCULATED)
+          IF (PLUMES(I)%HEIGHT /= -1._SP .OR. ANY(PLUMES(I)%VELOCITY /= 0)) THEN
+             CALL CHECK_PIPE_SOURCE(PLUMES(I))
+          ELSE
+# endif
           IF(PLUMES(i)%SIGLAYER > KBM1 .or. PLUMES(i)%SIGLAYER < 1)THEN
              write(chr,'(I7)') PLUMES(i)%SIGLAYER
              CALL FATAL_ERROR ("PLUME_DISCHARGE: FOR THE PLUME NAMED: " &
@@ -2000,6 +2011,9 @@ CONTAINS
                   & THE NAME LIST DOES NOT MATCH THE MODEL SETUP",&
                   & "YOU SPECIFIED SIGMA LAYER: "//chr)
           END IF
+# if defined (PLUME_CALCULATED)
+          END IF
+# endif
 
 ! ===============================================================================
 ! Irrelevant, we want it to be owned by the MSR proc   

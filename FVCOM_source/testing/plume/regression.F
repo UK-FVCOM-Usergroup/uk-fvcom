@@ -8,13 +8,16 @@ program plume_regression
   use all_vars
   use mod_plume
   use mod_plume_grid
+# if defined (WET_DRY)
+  use mod_wd, only: iswetn
+# endif
 # if defined (MULTIPROCESSOR)
-  use mod_par, only: nmap, nxmap, nlid_x
+  use mod_par, only: nmap, nxmap, nlid_x, ngid_x
 # endif
   use eqs_of_state, only: dens1, dens2, dens3, dens2g
   implicit none
   integer :: layer, eos, top
-  real(sp) :: reference(0:3,31), denominator, expected, momentum4
+  real(sp) :: reference(0:3,31), expected, pipe_area, m_initial, m_next, b_initial
   character(len=5), parameter :: density(3) = ['dens1','dens2','dens3']
 
 # if defined (MULTIPROCESSOR)
@@ -37,6 +40,8 @@ program plume_regression
   call ieee_set_halting_mode(ieee_divide_by_zero, .true.)
   call ieee_set_halting_mode(ieee_overflow, .true.)
   dbg_lvl = 0
+  allocate(plumes(2))
+  plumes%radius = 0.1_sp
 # if defined (MULTIPROCESSOR)
   if (nprocs > 2) then
      call partition_test
@@ -74,7 +79,6 @@ program plume_regression
   tplmdis = 8.0_sp
   splmdis = 32.0_sp
   qplmdis = 0.05_sp
-  pipe_radius = 0.1_sp
   plume_diffusor_on = .false.
   plume_diffusor_distance = 0.0_sp
 # if defined (MULTIPROCESSOR)
@@ -129,11 +133,14 @@ program plume_regression
   call dens2
   call run_case
   call dens2g(splmdis,tplmdis,reference(1,1:2))
-  denominator = 1.0_sp+rho1(1,kbm1)
-  momentum4 = (qplmdis(1)/pipe_radius)**4+2.0_sp*grav_n(1)*qplmdis(1)**2* &
-       (rho1(1,kbm1)-reference(1,1))/denominator
-  expected = -0.14_sp*sqrt(sqrt(momentum4))
-  if (abs(flxplm(1,kbm1-1)-expected) > 2.e-6_sp) error stop 'incorrect reduced gravity'
+  ! Use physical momentum M = Q*u, independently of the solver scaling.
+  ! Both steps span one metre in this grid.
+  pipe_area = real(pi,sp)*plumes(1)%radius**2
+  m_initial = qplmdis(1)**2/pipe_area
+  b_initial = grav_n(1)*qplmdis(1)*(rho1(1,kbm1)-reference(1,1))/(1.0_sp+rho1(1,kbm1))
+  m_next = sqrt(m_initial**2+2.0_sp*b_initial*qplmdis(1))
+  expected = -0.14_sp*sqrt(real(pi,sp)*m_next)
+  if (abs(flxplm(1,kbm1-1)-expected) > 2.e-6_sp) error stop 'incorrect MTT momentum scaling'
 
   ! Deliberately nonuniform neighbouring water and unequal cell areas.
   art1(1:3) = [1.0_sp,20.0_sp,40.0_sp]
@@ -185,14 +192,14 @@ program plume_regression
   plume_diffusor_on = .true.
   plume_diffusor_up = 1.0_sp
   plume_diffusor_down = 0.0_sp
-  plume_diffusor_radius = pipe_radius
+  plume_diffusor_radius = plumes(1)%radius
   plume_diffusor_distance = 0.4_sp
   call run_case
   if (any(flxplm /= reference)) error stop 'single port differs from pipe'
 
   ! Neutral jets grow by 0.014 m per substep. Starting at 0.03 m they
   ! cross half the 0.19 m spacing on substep 5 of 10. The remaining
-  ! half layer sees one jet with twice the original root momentum.
+  ! half layer sees one jet with four times the momentum flux of one port.
   splmdis = 34.0_sp
   plume_diffusor_up = 4.0_sp
   plume_diffusor_radius = 0.03_sp
@@ -229,18 +236,289 @@ program plume_regression
   splmdis = splmdis(2:1:-1)
   call run_case
   if (maxval(abs(reference-flxplm*splm)) > 1.e-5_sp) error stop 'source order changed transport'
+  call lagrangian_cases
+  call pipe_cases
+  call terminal_cases
   if (msr) print *, 'plume regression passed'
 
 # if defined (MULTIPROCESSOR)
   call mpi_finalize(ierr)
 # endif
 contains
+  subroutine lagrangian_grid(ids)
+    integer, intent(in) :: ids(:)
+    integer :: i
+    allocate(u(0:mt,kb),v(0:mt,kb),ntve(0:mt),nbve(mt,1),z(0:mt,kb))
+    allocate(vx(0:mt),vy(0:mt),lon(0:mt),lat(0:mt))
+    vx(0) = 0
+    vx(1:mt) = 2.0_sp*(ids-1)
+    vy = 0
+    lon = vx/111195.0_sp
+    lat = 0
+    ntve = 1
+    nbve(:,1) = [(i,i=1,mt)]
+    u = 0.2_sp
+    v = 0
+    do i = 1,kb
+       z(:,i) = -(i-1.0_sp)/kbm1
+    end do
+# if defined (MULTIPROCESSOR)
+    if (par) then
+       allocate(ngid_x(0:mt))
+       ngid_x = [0,ids]
+    end if
+# endif
+  end subroutine lagrangian_grid
+
+  subroutine lagrangian_cases
+    integer :: k, peak, release
+    real(sp) :: east(3,30)
+    call lagrangian_grid([1,2,3])
+    plume_model = 'lagrangian'
+    numplm_gl = 1
+    inodeplm = 2
+    ksigplm = kbm1
+    qplmdis = 0.05_sp
+    splmdis = 32.0_sp
+    tplmdis = 8.0_sp
+    u = 0
+    call run_case
+    if (flxplm(2,1) <= 0 .or. any(flxplm([1,3],:) /= 0)) error stop 'lagrangian calm rise'
+    ! In neutral still water, Q/Q0 = 1+2*sqrt(2)*alpha_j*s/b0.
+    ! A ten-diameter path ends in layer 28 after traversing 2 m.
+    splmdis = 34
+    lagrangian_max_sd = 10
+    call run_case
+    if (maxloc(flxplm(2,:),1) /= 28) error stop 'lagrangian length limit'
+    expected = qplmdis(1)*(1+2*sqrt(2._sp)*0.057_sp*1.5_sp/plumes(1)%radius)
+    ! Net discharge includes the withdrawal in layer 28. It equals
+    ! the flow at entry to layer 28, up to one integration substep.
+    if (abs(flxplm(2,28)-expected) > 0.03_sp*expected) error stop 'neutral lagrangian dilution'
+    lagrangian_max_sd = 350
+    splmdis = 32
+    call run_case
+    reference = flxplm
+    plume_diffusor_on = .true.
+    plume_diffusor_up = 1
+    plume_diffusor_radius = plumes(1)%radius
+    call run_case
+    if (any(reference /= flxplm)) error stop 'lagrangian pipe and port differ'
+    plume_diffusor_up = 4
+    plume_diffusor_distance = 0.25_sp
+    call run_case
+    reference = flxplm
+    plume_diffusor_distance = 1000
+    call run_case
+    if (reference(2,1) >= flxplm(2,1)) error stop 'lagrangian merger'
+    plume_diffusor_on = .false.
+
+    u = 0.2_sp
+    call run_case
+    east = flxplm(1:3,1:30)
+    if (maxval(east(3,:)) <= 0 .or. minval(east(3,:)) >= 0) error stop 'missing eastward path'
+    u = -u
+    call run_case
+    if (any(east(3:1:-1,:) /= flxplm(1:3,1:30))) error stop 'current reversal'
+    u = 0
+    v = 0.2_sp
+    vy = vx
+    vx = 0
+    lat = lon
+    lon = 0
+    call run_case
+    if (any(east /= flxplm(1:3,1:30))) error stop 'rotation of crossflow'
+    do k = 1,kbm1
+       s1(:,k) = 34.0_sp-0.2_sp*(kbm1-k)
+    end do
+    call dens2
+    call run_case
+    peak = findloc(any(flxplm(1:3,1:kbm1) < 0,dim=1),.true.,dim=1)
+    release = maxloc(sum(flxplm(1:3,1:kbm1),dim=1),dim=1)
+    if (msr) print *, 'lagrangian peak and release layers',peak,release
+    if (peak < 2 .or. release <= peak .or. release >= kbm1) error stop 'lagrangian fallback'
+    qplmdis = 0
+    call run_case
+    if (any(flxplm /= 0)) error stop 'stale lagrangian flux'
+  end subroutine lagrangian_cases
+
+  ! A triangle with a dual face at x=3 between y=0 and y=2. On two
+  ! ranks node 1 and node 2 have different owners, both with ghost copies.
+  subroutine terminal_cases
+    real(dp) :: weights(3,30),fraction
+    real(sp) :: q(1)
+    numplm_gl = 1
+    vx(1:3) = [0,6,3]
+    vy(1:3) = [0,0,6]
+    lon = vx/real(pi*6371000._dp/180,sp)
+    lat = vy/real(pi*6371000._dp/180,sp)
+    allocate(nv(0:1,4),el(0:mt))
+    nv(1,1:3) = [1,2,3]
+    nbve = 1
+    el = 0
+    art1 = 6
+    d = 30
+    d(2) = 60
+    call setup_plume_grid
+    ! A horizontal jet spreads vertically. Node 2 has twice the water
+    ! depth, so the same physical height straddles different layers.
+    call disc_case(3._dp,10._dp,[0._dp,1._dp,0._dp],weights)
+    if (count(weights>0) /= 4 .or. maxval(abs(weights(1,10:11)-0.25_dp))>2.e-6_dp .or. &
+        maxval(abs(weights(2,5:6)-0.25_dp))>2.e-6_dp) error stop 'terminal sigma overlap'
+    ! Offset the centre by half a radius. The small circular cap is
+    ! [acos(1/2) - sqrt(3)/4]/pi of the disc.
+    call disc_case(3.4_dp,10._dp,[0._dp,1._dp,0._dp],weights)
+    fraction = (acos(0.5_dp)-sqrt(3._dp)/4)/pi
+    if (abs(sum(weights(1,:))-fraction)>2.e-6_dp) error stop 'terminal offset cap'
+    ! Changing water level moves only the receiving column interfaces.
+    el(2) = 1
+    call disc_case(3._dp,10._dp,[0._dp,1._dp,0._dp],weights)
+    if (count(weights>0)/=3 .or. abs(weights(2,6)-0.5_dp)>2.e-6_dp) error stop 'terminal free surface'
+    el = 0
+    call disc_case(3._dp,10.5_dp,[0._dp,0.6_dp,0.8_dp],weights)
+    if (count(weights>0)/=2 .or. weights(1,11)<=0 .or. weights(2,6)<=0) error stop 'tilted disc thickness'
+    call disc_case(3._dp,10.8_dp,[0._dp,0._dp,1._dp],weights)
+    if (count(weights>0)/=2 .or. weights(1,11)<=0 .or. weights(2,6)<=0) error stop 'vertical disc thickness'
+    call disc_case(3._dp,0._dp,[0._dp,1._dp,0._dp],weights)
+    if (count(weights>0)/=2 .or. abs(sum(weights(:,1))-1)>1.e-10_dp) error stop 'surface clipping'
+    call disc_case(3._dp,30._dp,[0._dp,1._dp,0._dp],weights)
+    if (abs(weights(1,30)-1._dp/3)>2.e-6_dp .or. count(weights>0)/=3) error stop 'bed clipping'
+    call disc_case(3._dp,10._dp,[1._dp,0._dp,0._dp],weights)
+    if (abs(sum(weights(1,:))-0.5_dp)>2.e-6_dp) error stop 'coincident dual face'
+    ! A fully off-grid section is returned in the last wet column.
+    call disc_case(-4._dp,10._dp,[0._dp,1._dp,0._dp],weights)
+    if (count(weights>0)/=2 .or. abs(sum(weights(1,:))-1)>1.e-10_dp) error stop 'off-grid section'
+# if defined (WET_DRY)
+    allocate(iswetn(0:mt))
+    iswetn = 1
+    iswetn(2) = 0
+    call disc_case(3._dp,10._dp,[0._dp,1._dp,0._dp],weights)
+    if (any(weights(2,:)>0) .or. abs(sum(weights(1,:))-1)>1.e-10_dp) error stop 'dry outlet'
+    deallocate(iswetn)
+# endif
+    ! End-to-end, including intake and the FVCOM tracer and volume budgets.
+    ! The terminal disc extends into node 2 although the original area
+    ! ring has only node 1. This must hold on the two MPI owners too.
+    inodeplm(1) = 1
+    plumes(1)%height = 20
+    plumes(1)%velocity = [3._sp,1._sp,0._sp]
+    lagrangian_max_sd = sqrt(10._sp)/(2*plumes(1)%radius)
+    q = real(pi*plumes(1)%radius**2*sqrt(10._dp),sp)
+    call run_case(q)
+    if (any(flxplm(2,5:6)<=0) .or. any(flxplm(3,:)/=0)) error stop 'terminal flux coupling'
+    if (msr) print *, 'terminal disc overlap and flux budgets passed'
+  end subroutine terminal_cases
+
+  subroutine disc_case(x0,depth0,velocity,weights)
+    real(dp), intent(in) :: x0,depth0,velocity(3)
+    real(dp), intent(out) :: weights(:,:)
+    type(release_map) :: result
+    integer :: i
+    weights = 0
+    call terminal_weights(1,1,[x0,1._dp],depth0,velocity,real(pi*0.8_dp**2,sp),result)
+    do i = 1,result%count
+       associate(cell=>result%cell(i))
+          weights(cell%node,cell%layer) = cell%weight
+       end associate
+    end do
+# if defined (MULTIPROCESSOR)
+    if (par) call mpi_allreduce(mpi_in_place,weights,size(weights),mpi_dp,mpi_sum,mpi_comm_world,ierr)
+# endif
+    if (abs(sum(weights)-1)>1.e-10_dp .or. any(weights<0)) error stop 'terminal weight normalization'
+  end subroutine disc_case
+
+  subroutine pipe_cases
+    character(len=160) :: record
+    real(sp) :: q(2)
+    ! The preceding test rotated the grid into the y direction.
+    s1 = 34
+    t1 = 8
+    call dens2
+    u = 0
+    v = 0
+    splmdis = 34
+    tplmdis = 8
+    ksigplm = -1
+    qplmdis = 1
+    lagrangian_max_sd = 10
+    record = '&NML_PLUME PLUME_GRID_LOCATION=2, PIPE_RADIUS=0.10, PLUME_F=2.5, PLUME_U=0., PLUME_V=1.2, PLUME_W=0. /'
+    read(record,nml=nml_plume)
+    inodeplm(1) = plume_grid_location
+    plumes(1)%radius = pipe_radius
+    plumes(1)%height = plume_f
+    plumes(1)%velocity = [plume_u,plume_v,plume_w]
+    call check_pipe_source(plumes(1))
+    q = real(pi*0.1_dp**2*1.2_dp,sp)
+    call run_case(q)
+    if (flxplm(3,28) <= 0 .or. flxplm(2,28) >= 0) error stop 'horizontal pipe failed'
+    reference = flxplm
+    qplmdis = 0.003_sp
+    call run_case(q)
+    if (any(flxplm /= reference)) error stop 'positive gate changed velocity source'
+    plumes(1)%velocity(2) = -1.2_sp
+    call run_case(q)
+    if (flxplm(1,28) <= 0) error stop 'negative v'
+    d = 60
+    call run_case(q)
+    if (flxplm(1,29) <= 0) error stop 'fixed height at changed depth'
+    d = 30
+
+    ! Restore x orientation. A 3:4 jet travels about 1.2 m horizontally
+    ! and 1.6 m vertically before reaching the 2 m path limit.
+    vx = vy
+    vy = 0
+    lon = lat
+    lat = 0
+    plumes(1)%velocity = [0.6_sp,0._sp,0.8_sp]
+    q = real(pi*0.1_dp**2,sp)
+    call run_case(q)
+    if (flxplm(3,26) <= 0) error stop 'tilted pipe failed'
+    plumes(1)%velocity(3) = -0.8_sp
+    call run_case(q)
+    if (flxplm(3,30) <= 0) error stop 'downward pipe failed'
+    plumes(1)%height = 1.5_sp
+    call run_case(q)
+    if (flxplm(3,30) <= 0) error stop 'bed intersection'
+    qplmdis = 0
+    call run_case
+    if (any(flxplm /= 0)) error stop 'zero gate left pipe active'
+
+    ! A velocity source and a conventional flux source coexist.
+    numplm_gl = 2
+    inodeplm = [2,1]
+    ksigplm = [-1,10]
+    qplmdis = [1._sp,0.02_sp]
+    q(2) = qplmdis(2)
+    splmdis = [32._sp,33._sp]
+    tplmdis = [11._sp,9._sp]
+    call run_case(q)
+    if (maxval(flxplm(1,:)) <= 0 .or. maxval(flxplm(3,:)) <= 0) error stop 'mixed pipe modes'
+    ! Equal speeds, different pipe areas. With a ten-diameter limit the
+    ! two neutral vertical jets must travel 2 m and 4 m respectively.
+    record = '&NML_PLUME PLUME_GRID_LOCATION=3, PIPE_RADIUS=0.20 /'
+    read(record,nml=nml_plume)
+    plumes(2)%radius = pipe_radius
+    inodeplm = [1,plume_grid_location]
+    plumes%height = 6.5_sp
+    plumes(1)%velocity = [0._sp,0._sp,1.2_sp]
+    plumes(2)%velocity = plumes(1)%velocity
+    ksigplm = -1
+    splmdis = 34
+    tplmdis = 8
+    q = real(pi*1.2_dp*[0.1_dp,0.2_dp]**2,sp)
+    call run_case(q)
+    if (maxloc(flxplm(1,:),1) /= 22 .or. maxloc(flxplm(3,:),1) /= 20) error stop 'pipe diameter limit'
+    if (abs(sum(flxplm(1,:))-q(1)) > 1.e-6_sp .or. abs(sum(flxplm(3,:))-q(2)) > 1.e-6_sp) &
+         error stop 'individual pipe flow'
+    if (msr) print *, 'pipe flows (m3/s)',sum(flxplm(1,:)),sum(flxplm(3,:))
+    if (msr) print *, 'pipe vector, height and radius tests passed'
+  end subroutine pipe_cases
+
 # if defined (MULTIPROCESSOR)
   ! Compare every local cell, including stale copies, with a serial oracle.
   ! Each rank has two unique owners, a shared node on its right and a halo
   ! on its left. No rank sees the full chain. Sources lie on different ranks.
   subroutine partition_test
-    integer, parameter :: levels(6) = [3,12,30,30,3,30]
+    integer, parameter :: levels(8) = [3,12,30,30,3,30,30,30]
     integer :: p, i, j, step, lo, hi, g
     integer, allocatable :: ids(:)
     real(sp), allocatable :: truth(:,:,:,:)
@@ -253,7 +531,7 @@ contains
     sea_water_density_function = sw_dens2
     plume_diffusor_on = .false.
     plume_diffusor_distance = 0.0_sp
-    pipe_radius = 0.1_sp
+    plumes(2)%radius = 0.12_sp
 # if defined (FABM)
     fabm_model = .false.
 # endif
@@ -268,13 +546,26 @@ contains
     call chain_grid(ids)
     allocate(truth(mgl,kbm1,3,size(levels)))
     do step = 1,size(levels)
+       if (step >= size(levels)-1) plume_model = 'lagrangian'
+       if (step == size(levels)) then
+          plumes(1)%height = 3.5_sp
+          plumes(1)%velocity = [1._sp,0._sp,0.2_sp]
+       end if
        ksigplm = levels(step)
-       call run_case
+       if (step == size(levels)) then
+          call run_case([real(pi*0.1_dp**2*sqrt(1.04_dp),sp),qplmdis(2)])
+       else
+          call run_case
+       end if
        truth(:,:,1,step) = flxplm(1:m,1:kbm1)
        truth(:,:,2,step) = tplm(1:m,1:kbm1)
        truth(:,:,3,step) = splm(1:m,1:kbm1)
     end do
     if (any(truth(:,1,1,3) <= 0)) error stop 'test plume did not span the chain'
+    plume_model = 'MTT'
+    plumes(1)%height = -1
+    plumes(1)%velocity = 0
+    deallocate(u,v,ntve,nbve,z,vx,vy,lon,lat)
     deallocate(t1,s1,rho1,art1,grav_n,d,zz,dzz,nbsn,ntsn,flxplm,tplm,splm)
     deallocate(inodeplm,ksigplm,qplmdis,splmdis,tplmdis)
 # if defined (ICESHELF)
@@ -313,6 +604,11 @@ contains
     end do
     err = 0.0_sp
     do step = 1,size(levels)
+       if (step >= size(levels)-1) plume_model = 'lagrangian'
+       if (step == size(levels)) then
+          plumes(1)%height = 3.5_sp
+          plumes(1)%velocity = [1._sp,0._sp,0.2_sp]
+       end if
        if (msr) ksigplm = levels(step)
        call update_plumes_calculated
        if (.not.all(ieee_is_finite(flxplm)) .or. .not.all(ieee_is_finite(tplm)) .or. &
@@ -371,19 +667,24 @@ contains
        tplmdis = 8.0_sp
        splmdis = 32.0_sp
     end if
+    call lagrangian_grid(ids)
     call setup_plume_grid
     call plume_calculate_init
   end subroutine chain_grid
 # endif
 
-  subroutine run_case
+  subroutine run_case(physical_q)
+    real(sp), optional, intent(in) :: physical_q(:)
+    real(sp) :: input_q(numplm_gl)
+    input_q = qplmdis(1:numplm_gl)
+    if (present(physical_q)) input_q = physical_q(1:numplm_gl)
     call update_plumes_calculated
     if (.not.all(ieee_is_finite(flxplm))) error stop 'non-finite flow'
     if (.not.all(ieee_is_finite(splm))) error stop 'non-finite salinity'
     if (.not.all(ieee_is_finite(tplm))) error stop 'non-finite temperature'
-    call balance(flxplm,qplmdis)
-    call balance(flxplm*splm,qplmdis*splmdis)
-    call balance(flxplm*tplm,qplmdis*tplmdis)
+    call balance(flxplm,input_q)
+    call balance(flxplm*splm,input_q*splmdis(1:numplm_gl))
+    call balance(flxplm*tplm,input_q*tplmdis(1:numplm_gl))
   end subroutine run_case
 
   subroutine balance(field,input)
