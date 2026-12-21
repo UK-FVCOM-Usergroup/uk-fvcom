@@ -213,6 +213,31 @@ Inspect DBG_SBR output on the owning rank for the termination reason,
 global node, layer, distance, discharge and velocity. Vary the length limit
 before interpreting a release as a physical intrusion.
 
+### First contact with the bed
+
+For the lagrangian model, contact includes the outer edge of the section.
+For flow Q, speed U and N equal jets the radius per jet is
+`b = sqrt(Q/(N*pi*U))`. The section is perpendicular to the velocity, so
+its downward reach is `b*sqrt(u^2+v^2)/U`. Over a flat bed a horizontal
+jet stops when its radius reaches its clearance. A vertical jet has a
+horizontal section and stops at centreline contact. Merging changes N to
+one and triggers another contact check.
+
+FVCOM retains the centreline check and clips the inclined section against
+the nodal control volumes in the triangles incident to the current node.
+The bed is stepped at the dual faces. A shallower wet neighbour can stop
+the jet even when the centre remains over deeper water. The search uses
+the owner's local triangle fan, including halo nodes, without adding an
+MPI collective inside the integration loop. Very wide sections can touch
+a shoal beyond this fan before it is detected. Profile-only replay has no
+triangles and compares the lower edge to the current node's depth alone.
+
+An initial contact reports `bottom` without entrainment. When a trial step
+first ends in contact, bisection shortens it before committing displacement,
+momentum, entrainment and tracer loads. The outlet uses the resulting centre
+and direction. There is no centreline displacement to force it down to the
+bed. This change does not model shoreline impact or a wall jet.
+
 ### FVCOM coupling and checks
 
 The current is the mean of adjacent element U,V values in the local layer.

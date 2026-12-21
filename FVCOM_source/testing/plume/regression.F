@@ -344,7 +344,7 @@ contains
   ! A triangle with a dual face at x=3 between y=0 and y=2. On two
   ! ranks node 1 and node 2 have different owners, both with ghost copies.
   subroutine terminal_cases
-    real(dp) :: weights(3,30),fraction
+    real(dp) :: weights(3,30),fraction,centre,radius,flux
     real(sp) :: q(1)
     numplm_gl = 1
     vx(1:3) = [0,6,3]
@@ -405,6 +405,26 @@ contains
     q = real(pi*plumes(1)%radius**2*sqrt(10._dp),sp)
     call run_case(q)
     if (any(flxplm(2,5:6)<=0) .or. any(flxplm(3,:)/=0)) error stop 'terminal flux coupling'
+    ! The neighbour starts at x=3. For a jet along y the section is
+    ! in the x-depth plane. The edge must reach the submerged corner,
+    ! not merely overlap this column in vertical or horizontal projection.
+    ! The lowest part of this tilted section projects over deeper water.
+    if (bed_contact(1,[2.9_dp,1._dp],29.6_dp,[0.6_dp,0._dp,0.8_dp],pi*0.8_dp**2,1._dp)) &
+         error stop 'deep side of bed step'
+    d(2) = 10.4_sp
+    if (bed_contact(1,[2.2_dp,1._dp],10._dp,[0._dp,1._dp,0._dp],pi*0.8_dp**2,1._dp)) &
+         error stop 'premature shoal contact'
+    if (.not.bed_contact(1,[2.4_dp,1._dp],10._dp,[0._dp,1._dp,0._dp],pi*0.8_dp**2,1._dp)) &
+         error stop 'missed shoal contact'
+    if (bed_contact(1,[2.4_dp,1._dp],10._dp,[0._dp,1._dp,0._dp],pi*0.8_dp**2,4._dp)) &
+         error stop 'unmerged jet radius'
+    ! The same trajectory as above now contacts the shoal before the
+    ! centre reaches the face. The terminal water and tracer budgets hold.
+    call run_case(q)
+    if (serial) then
+       call bed_trace(centre,radius,flux)
+       if (abs(centre-10._dp)>1.e-6_dp .or. radius<=0.4_dp) error stop 'shoal trajectory'
+    end if
     if (msr) print *, 'terminal disc overlap and flux budgets passed'
   end subroutine terminal_cases
 
@@ -425,6 +445,67 @@ contains
 # endif
     if (abs(sum(weights)-1)>1.e-10_dp .or. any(weights<0)) error stop 'terminal weight normalization'
   end subroutine disc_case
+
+  subroutine bed_cases(flow)
+    real(sp), intent(in) :: flow
+    real(dp) :: centre,radius,flux
+    real(sp) :: velocity(3),height
+    velocity = plumes(1)%velocity
+    height = plumes(1)%height
+    ! Neutral water and zero current keep the direction fixed. Verify
+    ! the geometry with the actual last POINT, not just the release layer.
+    if (serial) then
+       call bed_trace(centre,radius,flux)
+       if (abs(centre+0.6_dp*radius-30)>1.e-6_dp .or. centre>=30) error stop 'inclined bed contact'
+    end if
+    plumes(1)%velocity = [1._sp,0._sp,0._sp]
+    plumes(1)%height = 0.25_sp
+    call run_case([flow])
+    if (any(flxplm(3,:)/=0)) error stop 'horizontal bed contact'
+    if (serial) then
+       call bed_trace(centre,radius,flux)
+       if (abs(centre-29.75_dp)>1.e-6_dp .or. abs(radius-0.25_dp)>1.e-6_dp) error stop 'growth at bed'
+       ! Q*speed is constant for this neutral jet. No entrainment past contact.
+       if (abs(flux-2.5_dp*flow)>1.e-6_dp) error stop 'flow at contact'
+    end if
+    plumes(1)%height = plumes(1)%radius
+    call run_case([flow])
+    if (serial) then
+       call bed_trace(centre,radius,flux)
+       if (abs(flux-flow)>1.e-7_dp) error stop 'nozzle already touching'
+    end if
+    plumes(1)%velocity = [0._sp,0._sp,-1._sp]
+    plumes(1)%height = 1.5_sp
+    call run_case([flow])
+    if (serial) then
+       call bed_trace(centre,radius,flux)
+       if (abs(centre-30)>1.e-7_dp) error stop 'vertical bed contact'
+    end if
+    plumes(1)%velocity = velocity
+    plumes(1)%height = height
+    if (msr) print *, 'plume rim contact with bed passed'
+  end subroutine bed_cases
+
+  subroutine bed_trace(centre,radius,flux)
+    real(dp), intent(out) :: centre,radius,flux
+    real(dp) :: dx,dy
+    integer :: unit,node,k
+    character(256) :: line
+    character(16) :: tag,reason
+    open(newunit=unit,status='scratch',action='readwrite')
+    call update_plumes_calculated(unit)
+    rewind(unit)
+    centre = -1
+    do
+       read(unit,'(A)') line
+       read(line,*) tag
+       if (tag=='END') exit
+       read(line,*) tag,node,k,dx,dy,centre,radius,flux
+    end do
+    read(line,*) tag,node,k,reason
+    close(unit)
+    if (reason/='bottom' .or. centre<0) error stop 'missing bed termination'
+  end subroutine bed_trace
 
   subroutine pipe_cases
     character(len=160) :: record
@@ -477,12 +558,16 @@ contains
     if (flxplm(3,30) <= 0) error stop 'downward pipe failed'
     plumes(1)%height = 1.5_sp
     call run_case(q)
-    if (flxplm(3,30) <= 0) error stop 'bed intersection'
+    ! The lower edge now touches at x=0.963 m, before the node switch
+    ! at 1 m. Waiting for centreline contact would release at node 3.
+    if (flxplm(2,30) <= 0 .or. any(flxplm(3,:) /= 0)) error stop 'late bed intersection'
+    call bed_cases(q(1))
     qplmdis = 0
     call run_case
     if (any(flxplm /= 0)) error stop 'zero gate left pipe active'
 
     ! A velocity source and a conventional flux source coexist.
+    plumes(1)%height = 2.5_sp  ! keep this routing check clear of the bed
     numplm_gl = 2
     inodeplm = [2,1]
     ksigplm = [-1,10]

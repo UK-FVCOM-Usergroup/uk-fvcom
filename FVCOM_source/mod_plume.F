@@ -339,6 +339,7 @@ MODULE MOD_PLUME
   ! Advance until a control volume changes, or the near field ends.
   ! A new column may have different sigma depths. Track physical depth.
   SUBROUTINE LAGRANGIAN_SEGMENT(P,NODE,GID,SPACING,MAX_LENGTH,K,NEXT,AREA,DONE,TRACE_UNIT)
+    USE MOD_PLUME_GRID, ONLY: BED_CONTACT
     INTEGER, OPTIONAL, INTENT(IN) :: TRACE_UNIT
     TYPE(LAGRANGIAN_STATE), INTENT(INOUT) :: P
     INTEGER, INTENT(IN) :: NODE,GID
@@ -347,6 +348,8 @@ MODULE MOD_PLUME
     REAL(SP), INTENT(OUT) :: AREA
     LOGICAL, INTENT(OUT) :: DONE
     REAL(DP) :: CURRENT(2), SPEED, B, RATE, STEP, DQ, GP, DZ_CELL, UPPER, LOWER, VNEW(3), W_OLD
+    REAL(DP) :: SAFE_STEP,HIT_STEP,DX(2),NEW_DEPTH
+    LOGICAL :: BOTTOM
     REAL(SP) :: PRESSURE_DEPTH
     INTEGER :: L, ELEM
     CHARACTER(LEN=16) :: REASON
@@ -374,7 +377,7 @@ MODULE MOD_PLUME
     END DO
     CURRENT = CURRENT/NTVE(NODE)
     REASON = "bottom"
-    DONE = P%DEPTH >= D(NODE)
+    DONE = BED_CONTACT(NODE,P%OFFSET,P%DEPTH,P%VEL,P%Q,P%JETS)
     DO WHILE (.NOT.DONE)
        SPEED = SQRT(SUM(P%VEL**2))
        GP = SOURCE_BUOYANCY(REAL(P%SALT,SP),REAL(P%TEMP,SP),PRESSURE_DEPTH, &
@@ -391,6 +394,8 @@ MODULE MOD_PLUME
           B = B*SQRT(P%JETS)
           P%JETS = 1
           P%DS = 0  ! no artificial expansion term across the merger
+          DONE = BED_CONTACT(NODE,P%OFFSET,P%DEPTH,P%VEL,P%Q,P%JETS)
+          IF (DONE) EXIT
        END IF
        IF (PRESENT(TRACE_UNIT) .AND. P%STEPS == 0) &
             WRITE(TRACE_UNIT,*) 'POINT ',GID,K,0._DP,0._DP,P%DEPTH,B,P%Q,P%JETS
@@ -400,12 +405,25 @@ MODULE MOD_PLUME
                   MAX_LENGTH-P%LENGTH)/SPEED)
        IF (ABS(GP) > 0) STEP = MIN(STEP,SQRT(0.1_DP*DZ_CELL/ABS(GP)))
        IF (RATE > 0) STEP = MIN(STEP,0.05_DP*P%Q/RATE)
-       DQ = RATE*STEP
+       ! Bracket contact before committing fluxes. Re-evaluate momentum,
+       ! radius and depth with the shorter time, including entrainment.
        W_OLD = P%VEL(3)
-       VNEW = P%Q*P%VEL
-       VNEW(1:2) = VNEW(1:2)+DQ*CURRENT
-       VNEW(3) = VNEW(3)+STEP*P%Q*GP
-       VNEW = VNEW/(P%Q+DQ)
+       CALL TRIAL_STEP
+       IF (BOTTOM) THEN
+          SAFE_STEP = 0
+          HIT_STEP = STEP
+          DO L = 1,32
+             STEP = (SAFE_STEP+HIT_STEP)/2
+             CALL TRIAL_STEP
+             IF (BOTTOM) THEN
+                HIT_STEP = STEP
+             ELSE
+                SAFE_STEP = STEP
+             END IF
+          END DO
+          STEP = HIT_STEP
+          CALL TRIAL_STEP
+       END IF
        P%TEMP = (P%Q*P%TEMP+DQ*T1(NODE,K))/(P%Q+DQ)
        P%SALT = (P%Q*P%SALT+DQ*S1(NODE,K))/(P%Q+DQ)
        P%Q = P%Q+DQ
@@ -414,22 +432,22 @@ MODULE MOD_PLUME
        P%OLD_GP = GP
        P%DS = STEP*SPEED
        P%LENGTH = P%LENGTH+P%DS
-       P%OFFSET = P%OFFSET+0.5_DP*STEP*(VNEW(1:2)+P%VEL(1:2))
-       P%DEPTH = P%DEPTH-0.5_DP*STEP*(VNEW(3)+W_OLD)
+       P%OFFSET = P%OFFSET+DX
+       P%DEPTH = NEW_DEPTH
        ! Record the displacement before the offset is rebased at a new node.
        IF (PRESENT(TRACE_UNIT)) WRITE(TRACE_UNIT,*) 'POINT ',GID,K, &
-            0.5_DP*STEP*(VNEW(1:2)+P%VEL(1:2)),P%DEPTH, &
+            DX,P%DEPTH, &
             SQRT(P%Q/(P%JETS*PI*MAX(NORM2(VNEW),1.E-5_DP))),P%Q,P%JETS
        P%VEL = VNEW
        IF (W_OLD > 0 .AND. VNEW(3) <= 0) P%TURNED = .TRUE.
        P%STEPS = P%STEPS+1
-       DONE = P%DEPTH <= 0 .OR. P%DEPTH >= D(NODE) .OR. P%STEPS >= 50000 .OR. &
+       DONE = P%DEPTH <= 0 .OR. BOTTOM .OR. P%STEPS >= 50000 .OR. &
               P%LENGTH >= MAX_LENGTH*(1-1.E-12_DP)
        IF (DONE) THEN
           IF (P%STEPS >= 50000) REASON = "step limit"
           IF (P%LENGTH >= MAX_LENGTH*(1-1.E-12_DP)) REASON = "length limit"
           IF (P%DEPTH <= 0) REASON = "surface"
-          IF (P%DEPTH >= D(NODE)) REASON = "bottom"
+          IF (BOTTOM) REASON = "bottom"
           EXIT
        END IF
        CALL LAGRANGIAN_NEIGHBOUR(NODE,P%OFFSET,NEXT)
@@ -443,6 +461,17 @@ MODULE MOD_PLUME
     END IF
     IF (DONE .AND. DBG_SET(DBG_SBR)) WRITE(IPT,*) 'lagrangian ',TRIM(REASON), &
          ' node, layer, path (m), Q (m3/s), velocity (m/s) ',GID,K,P%LENGTH,P%Q,P%VEL
+  CONTAINS
+    SUBROUTINE TRIAL_STEP
+      DQ = RATE*STEP
+      VNEW = P%Q*P%VEL
+      VNEW(1:2) = VNEW(1:2)+DQ*CURRENT
+      VNEW(3) = VNEW(3)+STEP*P%Q*GP
+      VNEW = VNEW/(P%Q+DQ)
+      DX = 0.5_DP*STEP*(VNEW(1:2)+P%VEL(1:2))
+      NEW_DEPTH = P%DEPTH-0.5_DP*STEP*(VNEW(3)+W_OLD)
+      BOTTOM = BED_CONTACT(NODE,P%OFFSET+DX,NEW_DEPTH,VNEW,P%Q+DQ,P%JETS)
+    END SUBROUTINE TRIAL_STEP
   END SUBROUTINE LAGRANGIAN_SEGMENT
 
   ! Optional diagnostic stream for a single-source serial replay.

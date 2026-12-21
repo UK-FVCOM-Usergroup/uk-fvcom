@@ -13,7 +13,7 @@ MODULE MOD_PLUME_GRID
   PRIVATE
   PUBLIC :: SETUP_PLUME_GRID, OWNED_PLUME_NODE, EXTEND_FOOTPRINT, PLUME_WEIGHTS, EXCHANGE_PLUME
 
-  PUBLIC :: RELEASE_MAP, TERMINAL_WEIGHTS
+  PUBLIC :: RELEASE_MAP, TERMINAL_WEIGHTS, BED_CONTACT
   TYPE RELEASE_CELL
      INTEGER :: NODE,LAYER
      REAL(DP) :: WEIGHT
@@ -342,6 +342,140 @@ CONTAINS
     AREA = MAX(0._DP,0.5_DP*AREA)
   END FUNCTION DISC_AREA
 
+  SUBROUTINE DISC_AXES(DISC,VEL)
+    TYPE(TERMINAL_DISC), INTENT(INOUT) :: DISC
+    REAL(DP), INTENT(IN) :: VEL(3)
+    REAL(DP) :: SPEED,HORIZ,AXIS(2)
+    DISC%TOL = 64*EPSILON(1._DP)*MAX(1._DP,DISC%RADIUS)
+    ! In disc coordinates the second axis points down. FVCOM w is upward.
+    SPEED = NORM2(VEL)
+    HORIZ = NORM2(VEL(1:2))
+    DISC%BASIS = 0
+    DISC%VERTICAL = 0
+    IF (HORIZ > 0) THEN
+       AXIS = VEL(1:2)/HORIZ
+       DISC%BASIS(:,1) = DISC%RADIUS*[-AXIS(2),AXIS(1)]
+       DISC%BASIS(:,2) = DISC%RADIUS*AXIS*(VEL(3)/SPEED)
+       DISC%VERTICAL = DISC%RADIUS*(HORIZ/SPEED)
+    ELSE
+       DISC%BASIS(1,1) = DISC%RADIUS
+       DISC%BASIS(2,2) = DISC%RADIUS
+    END IF
+  END SUBROUTINE DISC_AXES
+
+  SUBROUTINE CLIP_COLUMN(J,ELEM,DISC,A,BASE,SHARE)
+    INTEGER, INTENT(IN) :: J,ELEM
+    TYPE(TERMINAL_DISC), INTENT(IN) :: DISC
+    REAL(DP), INTENT(IN) :: A(2)
+    TYPE(POLYGON), INTENT(INOUT) :: BASE
+    REAL(DP), INTENT(INOUT) :: SHARE
+    REAL(DP) :: B(2),C(2),VERTEX(2,4),EDGE(2),NORMAL(2),PROJECTED(2),LIMIT,FACE_TOL
+    INTEGER :: L,FACE
+    L = FINDLOC(NV(ELEM,1:3),J,DIM=1)
+    IF (L == 0) CALL FATAL_ERROR("Invalid plume node-element adjacency")
+    B = METRES(NV(ELEM,MOD(L,3)+1),DISC%ORIGIN)-DISC%OFFSET
+    C = METRES(NV(ELEM,MOD(L+1,3)+1),DISC%ORIGIN)-DISC%OFFSET
+    VERTEX(:,1) = A
+    VERTEX(:,2) = (A+B)/2
+    VERTEX(:,3) = (A+B+C)/3
+    VERTEX(:,4) = (A+C)/2
+    DO FACE = 1,4
+       EDGE = VERTEX(:,MOD(FACE,4)+1)-VERTEX(:,FACE)
+       NORMAL = [EDGE(2),-EDGE(1)]
+       IF (DOT_PRODUCT(NORMAL,VERTEX(:,MOD(FACE+1,4)+1)-VERTEX(:,FACE)) > 0) NORMAL = -NORMAL
+       PROJECTED = MATMUL(NORMAL,DISC%BASIS)
+       LIMIT = DOT_PRODUCT(NORMAL,VERTEX(:,FACE))
+       ! A vertical section exactly along a shared face belongs
+       ! half to each side. Avoid counting the same strip twice.
+       ! Node coordinates are stored in SP. Include the rounding
+       ! of the metric projection from longitude and latitude.
+       FACE_TOL = MAX(DISC%TOL,4*EPSILON(1._SP)*NORM2(EDGE))
+# if defined (SPHERICAL)
+       FACE_TOL = MAX(FACE_TOL,1.E-8_DP)
+# endif
+       IF (MAXVAL(ABS(PROJECTED))+ABS(LIMIT) <= FACE_TOL*NORM2(NORMAL)) THEN
+          SHARE = 0.5_DP*SHARE
+       ELSE
+          CALL CLIP_FACE(BASE,PROJECTED,LIMIT)
+       END IF
+       IF (BASE%COUNT == 0) EXIT
+    END DO
+  END SUBROUTINE CLIP_COLUMN
+
+  ! A tangent point suffices for contact, even when the area is zero.
+  ! The clipped polygon is inside the unit square. If it contains the
+  ! circle, its sides touch it, otherwise look for the closest edge.
+  LOGICAL FUNCTION TOUCHES_DISC(POLY) RESULT(HIT)
+    TYPE(POLYGON), INTENT(IN) :: POLY
+    REAL(DP) :: A(2),EDGE(2),L2,T
+    INTEGER :: I
+    HIT = .FALSE.
+    IF (POLY%COUNT == 0) RETURN
+    A = POLY%XY(:,POLY%COUNT)
+    DO I=1,POLY%COUNT
+       EDGE = POLY%XY(:,I)-A
+       L2 = DOT_PRODUCT(EDGE,EDGE)
+       T = 0
+       IF (L2>0) T = MAX(0._DP,MIN(1._DP,-DOT_PRODUCT(A,EDGE)/L2))
+       HIT = SUM((A+T*EDGE)**2) <= 1+64*EPSILON(1._DP)
+       IF (HIT) RETURN
+       A = POLY%XY(:,I)
+    END DO
+  END FUNCTION TOUCHES_DISC
+
+  ! Use the same inclined section and nodal beds as the terminal release.
+  ! The centre owner has its incident triangles including halo nodes.
+  LOGICAL FUNCTION BED_CONTACT(NODE,OFFSET,DEPTH,VEL,Q,JETS) RESULT(HIT)
+    INTEGER, INTENT(IN) :: NODE
+    REAL(DP), INTENT(IN) :: OFFSET(2),DEPTH,VEL(3),Q,JETS
+    TYPE(TERMINAL_DISC) :: DISC
+    TYPE(POLYGON) :: BASE
+    REAL(DP) :: SPEED,CLEARANCE,TOL,A(2),SHARE
+    INTEGER :: I,ELEM,L,J
+    HIT = DEPTH >= D(NODE)
+    SPEED = NORM2(VEL)
+    IF (HIT .OR. SPEED < 1.E-5_DP) RETURN
+    DISC%RADIUS = SQRT(Q/(JETS*PI*SPEED))
+    CALL DISC_AXES(DISC,VEL)
+    ! Allow for SP rounding of the prescribed nozzle flux.
+    TOL = 2*EPSILON(1._SP)*DISC%VERTICAL
+    IF (.NOT.ALLOCATED(NV)) THEN
+       ! Profile replay supplies node depths but no triangle connectivity.
+       HIT = D(NODE)-DEPTH <= DISC%VERTICAL+TOL
+       RETURN
+    END IF
+# if defined (SPHERICAL)
+    DISC%ORIGIN = [LON(NODE),LAT(NODE)]
+# else
+    DISC%ORIGIN = [VX(NODE),VY(NODE)]
+# endif
+    DISC%OFFSET = OFFSET
+    DO I=1,NTVE(NODE)
+       ELEM = NBVE(NODE,I)
+       DO L=1,3
+          J = NV(ELEM,L)
+          IF (D(J) <= 0 .OR. ART1(J) <= 0) CYCLE
+          CLEARANCE = D(J)-DEPTH
+          IF (ALLOCATED(EL)) CLEARANCE = CLEARANCE+REAL(EL(NODE),DP)-EL(J)
+          IF (CLEARANCE > DISC%VERTICAL+TOL) CYCLE
+# if defined (WET_DRY)
+          IF (ALLOCATED(ISWETN)) THEN
+             IF (ISWETN(J) == 0) CYCLE
+          END IF
+# endif
+          A = METRES(J,DISC%ORIGIN)-OFFSET
+          BASE%COUNT = 4
+          BASE%XY(:,1:4) = RESHAPE([-1, -1, 1, -1, 1, 1, -1, 1],[2,4])
+          SHARE = 1
+          CALL CLIP_COLUMN(J,ELEM,DISC,A,BASE,SHARE)
+          ! Retain only the part at or below this column's bed.
+          CALL CLIP_FACE(BASE,[0._DP,-DISC%VERTICAL],TOL-CLEARANCE)
+          HIT = TOUCHES_DISC(BASE)
+          IF (HIT) RETURN
+       END DO
+    END DO
+  END FUNCTION BED_CONTACT
+
   ! Project a nodal control volume onto the terminal section, one adjacent
   ! triangle at a time. Each dual piece is bounded by the node, two edge
   ! midpoints and the element centroid, as in CELL_AREA.
@@ -351,9 +485,8 @@ CONTAINS
     REAL(DP), INTENT(OUT) :: FRACTIONS(:)
     LOGICAL, INTENT(IN) :: CENTRE_ONLY
     TYPE(POLYGON) :: BASE,SLICE
-    REAL(DP) :: A(2),B(2),C(2),VERTEX(2,4),EDGE(2),NORMAL(2),PROJECTED(2)
-    REAL(DP) :: DEPTH,TOP,BOTTOM,LIMIT,SHARE,FACE_TOL
-    INTEGER :: I,FACE,ELEM,L,K
+    REAL(DP) :: A(2),DEPTH,TOP,BOTTOM,SHARE
+    INTEGER :: I,K
     FRACTIONS = 0
     DEPTH = DISC%DEPTH
     IF (ALLOCATED(EL)) DEPTH = DEPTH+EL(J)
@@ -363,36 +496,7 @@ CONTAINS
        BASE%XY(:,1:4) = RESHAPE([-1, -1, 1, -1, 1, 1, -1, 1],[2,4])
        SHARE = 1
        IF (.NOT.CENTRE_ONLY) THEN
-          ELEM = NBVE(J,I)
-          L = FINDLOC(NV(ELEM,1:3),J,DIM=1)
-          IF (L == 0) CALL FATAL_ERROR("Invalid plume node-element adjacency")
-          B = METRES(NV(ELEM,MOD(L,3)+1),DISC%ORIGIN)-DISC%OFFSET
-          C = METRES(NV(ELEM,MOD(L+1,3)+1),DISC%ORIGIN)-DISC%OFFSET
-          VERTEX(:,1) = A
-          VERTEX(:,2) = (A+B)/2
-          VERTEX(:,3) = (A+B+C)/3
-          VERTEX(:,4) = (A+C)/2
-          DO FACE = 1,4
-             EDGE = VERTEX(:,MOD(FACE,4)+1)-VERTEX(:,FACE)
-             NORMAL = [EDGE(2),-EDGE(1)]
-             IF (DOT_PRODUCT(NORMAL,VERTEX(:,MOD(FACE+1,4)+1)-VERTEX(:,FACE)) > 0) NORMAL = -NORMAL
-             PROJECTED = MATMUL(NORMAL,DISC%BASIS)
-             LIMIT = DOT_PRODUCT(NORMAL,VERTEX(:,FACE))
-             ! A vertical section exactly along a shared face belongs
-             ! half to each side. Avoid counting the same strip twice.
-             ! Node coordinates are stored in SP. Include the rounding
-             ! of the metric projection from longitude and latitude.
-             FACE_TOL = MAX(DISC%TOL,4*EPSILON(1._SP)*NORM2(EDGE))
-# if defined (SPHERICAL)
-             FACE_TOL = MAX(FACE_TOL,1.E-8_DP)
-# endif
-             IF (MAXVAL(ABS(PROJECTED))+ABS(LIMIT) <= FACE_TOL*NORM2(NORMAL)) THEN
-                SHARE = 0.5_DP*SHARE
-             ELSE
-                CALL CLIP_FACE(BASE,PROJECTED,LIMIT)
-             END IF
-             IF (BASE%COUNT < 3) EXIT
-          END DO
+          CALL CLIP_COLUMN(J,NBVE(J,I),DISC,A,BASE,SHARE)
           IF (BASE%COUNT < 3) CYCLE
        END IF
        DO K = 1,KBM1
@@ -464,7 +568,7 @@ CONTAINS
     TYPE(TERMINAL_DISC) :: DISC
     TYPE(RELEASE_CELL), ALLOCATABLE :: LARGER(:)
     INTEGER :: CENTRE,I,J,K,R,PASS
-    REAL(DP) :: ANCHOR(3),SPEED,HORIZ,TOTAL,FRACTIONS(KBM1),AXIS(2)
+    REAL(DP) :: ANCHOR(3),TOTAL,FRACTIONS(KBM1)
 # if defined (MULTIPROCESSOR)
     INTEGER :: IERR
 # endif
@@ -486,21 +590,7 @@ CONTAINS
     DISC%DEPTH = ANCHOR(3)
     DISC%OFFSET = OFFSET
     DISC%RADIUS = SQRT(REAL(AREA,DP)/PI)
-    DISC%TOL = 64*EPSILON(1._DP)*MAX(1._DP,DISC%RADIUS)
-    ! In disc coordinates the second axis points down. FVCOM w is upward.
-    SPEED = NORM2(VEL)
-    HORIZ = NORM2(VEL(1:2))
-    DISC%BASIS = 0
-    DISC%VERTICAL = 0
-    IF (HORIZ > 0) THEN
-       AXIS = VEL(1:2)/HORIZ
-       DISC%BASIS(:,1) = DISC%RADIUS*[-AXIS(2),AXIS(1)]
-       DISC%BASIS(:,2) = DISC%RADIUS*AXIS*(VEL(3)/SPEED)
-       DISC%VERTICAL = DISC%RADIUS*(HORIZ/SPEED)
-    ELSE
-       DISC%BASIS(1,1) = DISC%RADIUS
-       DISC%BASIS(2,2) = DISC%RADIUS
-    END IF
+    CALL DISC_AXES(DISC,VEL)
     CALL EXTEND_FOOTPRINT(ID,GID,AREA)
     IF (ALLOCATED(NV)) CALL COVER_DISC(ID,GID,DISC)
     ALLOCATE(RELEASE%CELL(16))
