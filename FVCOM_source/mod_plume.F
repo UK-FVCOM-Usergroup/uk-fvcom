@@ -620,9 +620,16 @@ MODULE MOD_PLUME
     SUBROUTINE INTAKE(II,K,AREA,FLOW)
       INTEGER, INTENT(IN) :: II,K
       REAL(SP), INTENT(IN) :: AREA,FLOW
-      INTEGER :: I,J,NUM
-      REAL(DP) :: VOLUME
+      INTEGER :: NUM
       CALL PLUME_WEIGHTS(II,AREA,NODES,WEIGHT,NUM)
+      CALL APPLY_INTAKE(II,K,FLOW,NUM)
+    END SUBROUTINE INTAKE
+
+    SUBROUTINE APPLY_INTAKE(II,K,FLOW,NUM)
+      INTEGER, INTENT(IN) :: II,K,NUM
+      REAL(SP), INTENT(IN) :: FLOW
+      INTEGER :: I,J
+      REAL(DP) :: VOLUME
       DO I = 1,NUM
          J = NODES(I)
          ! Account for the actual rounded change in the FVCOM flux field.
@@ -635,7 +642,7 @@ MODULE MOD_PLUME
          IF (FABM_MODEL) TRANSPORT(3:,II) = TRANSPORT(3:,II)+VOLUME*FABM_ALL(J,K,:)
 # endif
       END DO
-    END SUBROUTINE INTAKE
+    END SUBROUTINE APPLY_INTAKE
 
     SUBROUTINE TRACK_LAGRANGIAN(ID)
       INTEGER, INTENT(IN) :: ID
@@ -645,7 +652,10 @@ MODULE MOD_PLUME
       REAL(SP) :: AREA, PREVIOUS
       REAL(DP) :: RADIUS, MAX_LENGTH, SPACING
 # if defined (MULTIPROCESSOR)
-      REAL(DP) :: MSG(22)
+      INTEGER :: NSEG, SEG, ROOT, NLOCAL
+      REAL(SP) :: FLOW
+      REAL(DP) :: MSG(25)
+      REAL(DP), ALLOCATABLE :: PENDING(:,:), LARGER(:,:)
 # endif
       GID = SOURCE(1,ID)
       P%START = SOURCE(2,ID)
@@ -680,15 +690,47 @@ MODULE MOD_PLUME
       DO
          PREVIOUS = REAL(P%Q,SP)
          NODE = OWNED_PLUME_NODE(GID)
-         IF (NODE > 0) CALL LAGRANGIAN_SEGMENT(P,NODE,GID,SPACING,MAX_LENGTH,LEVEL,NEXT,AREA,DONE,TRACE_UNIT)
 # if defined (MULTIPROCESSOR)
          IF (PAR) THEN
-            ! One owner supplies the segment. DP represents all 32-bit
-            ! global IDs exactly. No communication inside the substeps.
+            ! March across all columns owned by this rank. No MPI in
+            ! the local loop. Later segments do not sample FLXPLM.
             MSG = 0
-            IF (NODE > 0) MSG = [P%Q,P%TEMP,P%SALT,P%VEL,P%OFFSET,P%DEPTH,P%JETS,P%LENGTH, &
-                 P%DS,P%OLD_DIR,P%OLD_B,P%OLD_GP,REAL(P%STEPS,DP),MERGE(1._DP,0._DP,P%TURNED), &
-                 REAL(LEVEL,DP),REAL(NEXT,DP),REAL(AREA,DP),MERGE(1._DP,0._DP,DONE)]
+            NSEG = 0
+            IF (NODE > 0) THEN
+               DO
+                  CALL LAGRANGIAN_SEGMENT(P,NODE,GID,SPACING,MAX_LENGTH,LEVEL,NEXT,AREA,DONE,TRACE_UNIT)
+                  FLOW = REAL(P%Q,SP)-PREVIOUS
+                  PREVIOUS = REAL(P%Q,SP)
+                  IF (FLOW /= 0._SP) THEN
+                     ! After the first halo intake defer the rest of this
+                     ! owner's path too, preserving order on revisited cells.
+                     NLOCAL = 0
+                     IF (NSEG == 0) CALL LOCAL_INTAKE_WEIGHTS(GID,AREA,NODES,WEIGHT,NLOCAL)
+                     IF (NLOCAL > 0) THEN
+                        CALL APPLY_INTAKE(ID,LEVEL,FLOW,NLOCAL)
+                     ELSE
+                        IF (.NOT.ALLOCATED(PENDING)) ALLOCATE(PENDING(4,KBM1))
+                        IF (NSEG == SIZE(PENDING,2)) THEN
+                           ALLOCATE(LARGER(4,2*NSEG))
+                           LARGER(:,1:NSEG) = PENDING
+                           CALL MOVE_ALLOC(LARGER,PENDING)
+                        END IF
+                        NSEG = NSEG+1
+                        PENDING(:,NSEG) = [REAL(GID,DP),REAL(LEVEL,DP),REAL(AREA,DP),REAL(FLOW,DP)]
+                     END IF
+                  END IF
+                  IF (DONE) EXIT
+                  NODE = OWNED_PLUME_NODE(NEXT)
+                  IF (NODE == 0) EXIT
+                  GID = NEXT
+               END DO
+               MSG = [P%Q,P%TEMP,P%SALT,P%VEL,P%OFFSET,P%DEPTH,P%JETS,P%LENGTH, &
+                    P%DS,P%OLD_DIR,P%OLD_B,P%OLD_GP,REAL(P%STEPS,DP),MERGE(1._DP,0._DP,P%TURNED), &
+                    REAL(GID,DP),REAL(NEXT,DP),MERGE(1._DP,0._DP,DONE),REAL(LEVEL,DP),REAL(AREA,DP), &
+                    REAL(NSEG,DP),REAL(MYID,DP)]
+            END IF
+            ! All ranks agree on the next owner or the terminal column,
+            ! and on whether a distributed intake needs replaying.
             CALL MPI_ALLREDUCE(MPI_IN_PLACE,MSG,SIZE(MSG),MPI_DP,MPI_SUM,MPI_COMM_WORLD,IERR)
             P%Q = MSG(1)
             P%TEMP = MSG(2)
@@ -704,15 +746,31 @@ MODULE MOD_PLUME
             P%OLD_GP = MSG(16)
             P%STEPS = NINT(MSG(17))
             P%TURNED = MSG(18) > 0
-            LEVEL = NINT(MSG(19))
+            GID = NINT(MSG(19))
             NEXT = NINT(MSG(20))
-            AREA = REAL(MSG(21),SP)
-            DONE = MSG(22) > 0
-            IF (NEXT < 1) CALL FATAL_ERROR("Missing Lagrangian plume owner")
+            DONE = MSG(21) > 0
+            LEVEL = NINT(MSG(22))
+            AREA = REAL(MSG(23),SP)
+            NSEG = NINT(MSG(24))
+            ROOT = NINT(MSG(25))-1
+            IF (NEXT < 1 .OR. ROOT < 0 .OR. ROOT >= NPROCS) CALL FATAL_ERROR("Missing Lagrangian plume owner")
+            IF (NSEG > 0) THEN
+               IF (MYID-1 /= ROOT) ALLOCATE(PENDING(4,NSEG))
+               CALL MPI_BCAST(PENDING,4*NSEG,MPI_DP,ROOT,MPI_COMM_WORLD,IERR)
+               DO SEG = 1,NSEG
+                  CALL EXTEND_FOOTPRINT(ID,NINT(PENDING(1,SEG)),REAL(PENDING(3,SEG),SP))
+                  CALL INTAKE(ID,NINT(PENDING(2,SEG)),REAL(PENDING(3,SEG),SP),REAL(PENDING(4,SEG),SP))
+               END DO
+               DEALLOCATE(PENDING)
+            END IF
+         ELSE
+# endif
+            CALL LAGRANGIAN_SEGMENT(P,NODE,GID,SPACING,MAX_LENGTH,LEVEL,NEXT,AREA,DONE,TRACE_UNIT)
+            CALL EXTEND_FOOTPRINT(ID,GID,AREA)
+            CALL INTAKE(ID,LEVEL,AREA,REAL(P%Q,SP)-PREVIOUS)
+# if defined (MULTIPROCESSOR)
          END IF
 # endif
-         CALL EXTEND_FOOTPRINT(ID,GID,AREA)
-         CALL INTAKE(ID,LEVEL,AREA,REAL(P%Q,SP)-PREVIOUS)
          IF (DONE) EXIT
          GID = NEXT
       END DO

@@ -220,6 +220,20 @@ list(TRANSFORM julian_sources PREPEND "${fvcom_julian_SOURCE_DIR}/")
 add_library(fvcom_julian STATIC ${julian_sources})
 target_include_directories(fvcom_julian PUBLIC "${fvcom_julian_SOURCE_DIR}")
 
+# The bundled Julian C interface returns -1 for true on Linux. GNU
+# Fortran requires 1 for a true LOGICAL, including FJul_ParseDT results.
+# Pre-include the guarded header only in Julian C translation units.
+if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(fvcom_julian PRIVATE
+    "$<$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang,IntelLLVM>:-include;${CMAKE_CURRENT_SOURCE_DIR}/libs/julian_gfortran.h>")
+endif()
+
+if(BUILD_TESTING)
+  add_executable(julian_logical testing/julian_logical.F90)
+  target_link_libraries(julian_logical PRIVATE fvcom_julian)
+  add_test(NAME julian_logical COMMAND julian_logical)
+endif()
+
 file(GLOB metis_sources "${fvcom_metis_SOURCE_DIR}/*.c")
 list(REMOVE_ITEM metis_sources "${fvcom_metis_SOURCE_DIR}/metis_source.c")
 add_library(fvcom_metis STATIC ${metis_sources})
@@ -282,7 +296,7 @@ if(ENABLE_FABM)
 
   FetchContent_Declare(fabm
     GIT_REPOSITORY https://github.com/fabm-model/fabm.git
-    GIT_TAG v0.96.0
+    GIT_TAG v2.1.6
     )
 
   FetchContent_GetProperties(fabm)

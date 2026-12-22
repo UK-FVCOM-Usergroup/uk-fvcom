@@ -2054,8 +2054,10 @@ CONTAINS
        NULLIFY(PLUME_FORCING(I)%SALT_N)
        NULLIFY(PLUME_FORCING(I)%SALT_P)
 # if defined (FABM)
-       ALLOCATE(PLUME_FORCING(I)%FABM_N(size(model%state_variables)))
-       ALLOCATE(PLUME_FORCING(I)%FABM_P(size(model%state_variables)))
+    IF (FABM_MODEL) THEN
+          ALLOCATE(PLUME_FORCING(I)%FABM_N(size(model%interior_state_variables)))
+          ALLOCATE(PLUME_FORCING(I)%FABM_P(size(model%interior_state_variables)))
+    END IF
 # endif
     END DO
 
@@ -2067,7 +2069,9 @@ CONTAINS
     ALLOCATE(TPLMDIS(NUMPLM));              TPLMDIS      =  0.0_SP
     ALLOCATE(SPLMDIS(NUMPLM));              SPLMDIS      =  0.0_SP
 # if defined (FABM)
-    ALLOCATE(FABMPLMDIS(NUMPLM,size(model%state_variables))); FABMPLMDIS  = 0.0_SP
+    IF (FABM_MODEL) THEN
+       ALLOCATE(FABMPLMDIS(NUMPLM,size(model%interior_state_variables))); FABMPLMDIS  = 0.0_SP
+    END IF
 # endif
  
 
@@ -2207,9 +2211,9 @@ CONTAINS
 
        IF(FABM_MODEL)THEN
 
-         DO IFABM=1,size(model%state_variables)
+         DO IFABM=1,size(model%interior_state_variables)
          ! GET THE BIOLOGICAL CONCENTRATION FOR CURRENT PELAGIC STATE VARIABLE
-           VAR => FIND_VAR(NCF,TRIM(model%state_variables(IFABM)%name),FOUND)
+           VAR => FIND_VAR(NCF,TRIM(model%interior_state_variables(IFABM)%name),FOUND)
            IF(FOUND) THEN
              ALLOCATE(STORAGE_VEC(nrs), stat = status)
              IF(STATUS /= 0) CALL FATAL_ERROR("ALLOCATION ERROR IN PLUME_DISCHARGE")
@@ -14464,7 +14468,7 @@ CONTAINS
 # if defined (FABM)
        IF(PRESENT(FABMR)) THEN
 
-       DO IFABM=1,size(model%state_variables)
+       DO IFABM=1,size(model%interior_state_variables)
 
           IF(ASSOCIATED(PLUME_FORCING(I)%FABM_N(IFABM)%P))THEN
              ! Plume data for this variable is available in the current plume file

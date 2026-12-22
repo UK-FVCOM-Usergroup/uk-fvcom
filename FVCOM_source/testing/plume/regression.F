@@ -604,7 +604,8 @@ contains
   ! on its left. No rank sees the full chain. Sources lie on different ranks.
   subroutine partition_test
     integer, parameter :: levels(8) = [3,12,30,30,3,30,30,30]
-    integer :: p, i, j, step, lo, hi, g
+    integer :: p, i, j, step, lo, hi, g, count_local, local_nodes(4)
+    real(sp) :: local_weight(4), target
     integer, allocatable :: ids(:)
     real(sp), allocatable :: truth(:,:,:,:)
     real(sp) :: err(3), worst(3)
@@ -687,6 +688,23 @@ contains
        t1(j,:) = -999.0_sp
        s1(j,:) = -999.0_sp
     end do
+    ! Only one rank probes each footprint. No collective is permitted.
+    ! On rank 1 node 3 is internal but belongs to rank 2. On rank 2
+    ! node 2 is a halo. Neither copy has a usable control-volume area.
+    if (myid == 1) then
+       target = art1(1)+0.5_sp*art1(2)
+       call local_intake_weights(1,target,local_nodes,local_weight,count_local)
+       if (count_local /= 2) error stop 'missed local intake ring'
+       if (any(local_nodes(1:2) /= [1,2])) error stop 'local intake order'
+       if (abs(sum(local_weight(1:2))-1._sp) > 4*epsilon(1._sp)) error stop 'local intake weights'
+       call local_intake_weights(1,art1(1)+2*art1(2),local_nodes,local_weight,count_local)
+       if (count_local /= 0) error stop 'shared copy used as owner'
+       call local_intake_weights(1,target,local_nodes,local_weight,count_local)
+       if (count_local /= 2) error stop 'failed halo probe damaged local cache'
+    else if (myid == 2) then
+       call local_intake_weights(3,2*art1(1),local_nodes,local_weight,count_local)
+       if (count_local /= 0) error stop 'halo used as owner'
+    end if
     err = 0.0_sp
     do step = 1,size(levels)
        if (step >= size(levels)-1) plume_model = 'lagrangian'

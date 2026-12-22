@@ -2107,6 +2107,18 @@ END SUBROUTINE FABM_MIXING
 # endif 
 ! End of ! defined(MPDATA)
 
+# if defined (PLUME_CALCULATED) && !defined (MPDATA)
+  ! Signed intake and outlet transport, in concentration times m3/s.
+  ! The explicit solver subtracts XFLUX in the concentration update.
+  IF (NUMPLM_GL > 0 .AND. ALLOCATED(FABMPLM)) THEN
+     DO K=1,KBM1
+        DO I=1,M
+           XFLUX(I,K,IFABM) = XFLUX(I,K,IFABM) - FLXPLM(I,K)*FABMPLM(I,K,IFABM)
+        END DO
+     END DO
+  END IF
+# endif
+
   !--Update Variables------------------------------------------------------------!
   !
 #  if defined (WET_DRY)

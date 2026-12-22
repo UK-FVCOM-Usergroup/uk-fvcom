@@ -13,6 +13,7 @@ MODULE MOD_PLUME_GRID
   PRIVATE
   PUBLIC :: SETUP_PLUME_GRID, OWNED_PLUME_NODE, EXTEND_FOOTPRINT, PLUME_WEIGHTS, EXCHANGE_PLUME
 
+  PUBLIC :: LOCAL_INTAKE_WEIGHTS
   PUBLIC :: RELEASE_MAP, TERMINAL_WEIGHTS, BED_CONTACT
   TYPE RELEASE_CELL
      INTEGER :: NODE,LAYER
@@ -42,6 +43,8 @@ MODULE MOD_PLUME_GRID
      TYPE(RING), ALLOCATABLE :: RINGS(:)
   END TYPE
   TYPE(FOOTPRINT), ALLOCATABLE :: PATCH(:)
+  ! Never let an owner-only search change a collective footprint.
+  TYPE(FOOTPRINT) :: LOCAL_PATCH
   LOGICAL, ALLOCATABLE :: OWNED(:)
 # if defined (MULTIPROCESSOR)
   TYPE(COMM), ALLOCATABLE :: TO_COPIES(:), TO_OWNER(:)
@@ -54,6 +57,7 @@ CONTAINS
     INTEGER, ALLOCATABLE :: OWNER(:), SEND(:), RECV(:)
     INTEGER :: P, I, J, NS, NR, SENT, RECEIVED
 # endif
+    LOCAL_PATCH = FOOTPRINT()
     IF (ALLOCATED(PATCH)) DEALLOCATE(PATCH)
     IF (ALLOCATED(OWNED)) DEALLOCATE(OWNED)
     ALLOCATE(OWNED(0:MT))
@@ -142,6 +146,43 @@ CONTAINS
   SUBROUTINE EXTEND_FOOTPRINT(ID,GLOBAL_ID,TARGET_AREA)
     INTEGER, INTENT(IN) :: ID, GLOBAL_ID
     REAL(SP), INTENT(IN) :: TARGET_AREA
+    IF (ALLOCATED(PATCH)) THEN
+       IF (SIZE(PATCH) /= NUMPLM_GL) DEALLOCATE(PATCH)
+    END IF
+    IF (.NOT.ALLOCATED(PATCH)) ALLOCATE(PATCH(NUMPLM_GL))
+    CALL GROW_FOOTPRINT(PATCH(ID),GLOBAL_ID,TARGET_AREA)
+  END SUBROUTINE EXTEND_FOOTPRINT
+
+  ! Probe the actual intake rings, not the entire neighbourhood of
+  ! the centre. Do not trust a halo copy's area or scalar fields.
+  SUBROUTINE LOCAL_INTAKE_WEIGHTS(GLOBAL_ID,TARGET_AREA,NODES,WEIGHT,NUM)
+    INTEGER, INTENT(IN) :: GLOBAL_ID
+    REAL(SP), INTENT(IN) :: TARGET_AREA
+    INTEGER, INTENT(OUT) :: NODES(:),NUM
+    REAL(SP), INTENT(OUT) :: WEIGHT(:)
+    LOGICAL :: HALO
+    INTEGER :: J
+    J = OWNED_PLUME_NODE(GLOBAL_ID)
+    NUM = 0
+    IF (J == 0) RETURN
+    IF (ART1(J) >= TARGET_AREA) THEN
+       NODES(1) = J
+       WEIGHT(1) = 1._SP
+       NUM = 1
+       RETURN
+    END IF
+    CALL GROW_FOOTPRINT(LOCAL_PATCH,GLOBAL_ID,TARGET_AREA,HALO)
+    IF (HALO) RETURN
+    CALL RING_WEIGHTS(LOCAL_PATCH,TARGET_AREA,NODES,WEIGHT,NUM)
+  END SUBROUTINE LOCAL_INTAKE_WEIGHTS
+
+  ! With HALO present, commit complete local rings only. A partially
+  ! filled outer ring still needs the area of every node in that ring.
+  SUBROUTINE GROW_FOOTPRINT(F,GLOBAL_ID,TARGET_AREA,HALO)
+    TYPE(FOOTPRINT), INTENT(INOUT) :: F
+    INTEGER, INTENT(IN) :: GLOBAL_ID
+    REAL(SP), INTENT(IN) :: TARGET_AREA
+    LOGICAL, OPTIONAL, INTENT(OUT) :: HALO
     INTEGER :: I, J, K, L, R, NUM, INBOX
     INTEGER, ALLOCATABLE :: CANDIDATE(:), REQUEST(:)
     LOGICAL, ALLOCATABLE :: SEEN(:)
@@ -150,80 +191,79 @@ CONTAINS
 # if defined (MULTIPROCESSOR)
     INTEGER :: P, IERR
 # endif
-    IF (ALLOCATED(PATCH)) THEN
-       IF (SIZE(PATCH) /= NUMPLM_GL) DEALLOCATE(PATCH)
+    IF (PRESENT(HALO)) HALO = .FALSE.
+    IF (F%SOURCE /= GLOBAL_ID) THEN
+       F = FOOTPRINT()
+       F%SOURCE = GLOBAL_ID
+       ALLOCATE(F%RINGS(4))
     END IF
-    IF (.NOT.ALLOCATED(PATCH)) ALLOCATE(PATCH(NUMPLM_GL))
-    ASSOCIATE(F => PATCH(ID))
-      IF (F%SOURCE /= GLOBAL_ID) THEN
-         F = FOOTPRINT()
-         F%SOURCE = GLOBAL_ID
-         ALLOCATE(F%RINGS(4))
-      END IF
-      COVERED = 0.0_SP
-      IF (F%COUNT > 0) COVERED = F%RINGS(F%COUNT)%COVERED
-      IF (F%EXHAUSTED .OR. COVERED >= TARGET_AREA) RETURN
-      INBOX = 0
+    COVERED = 0.0_SP
+    IF (F%COUNT > 0) COVERED = F%RINGS(F%COUNT)%COVERED
+    IF (F%EXHAUSTED .OR. COVERED >= TARGET_AREA) RETURN
+    INBOX = 0
 # if defined (MULTIPROCESSOR)
-      IF (PAR) INBOX = SUM(TO_OWNER%NRCV)
+    IF (PAR .AND. .NOT.PRESENT(HALO)) INBOX = SUM(TO_OWNER%NRCV)
 # endif
-      ALLOCATE(SEEN(MT),CANDIDATE(MT),REQUEST(0:MT+INBOX))
-      SEEN = .FALSE.
-      DO R = 1,F%COUNT
-         SEEN(F%RINGS(R)%NODE) = .TRUE.
-      END DO
-      DO WHILE (COVERED < TARGET_AREA)
-         R = F%COUNT
-         NUM = 0
-         IF (R == 0) THEN
-            J = OWNED_PLUME_NODE(GLOBAL_ID)
-            IF (J > 0) CALL ADD_NODE(J)
-         ELSE
-            REQUEST = 0
-            DO I = 1,SIZE(F%RINGS(R)%NODE)
-               J = F%RINGS(R)%NODE(I)
-               DO K = 1,NTSN(J)
-                  L = NBSN(J,K)
-                  IF (L < 1 .OR. L > MT) CYCLE
-                  IF (OWNED(L)) THEN
-                     CALL ADD_NODE(L)
-                  ELSE
-                     REQUEST(L) = 1
-                  END IF
-               END DO
-            END DO
+    ALLOCATE(SEEN(MT),CANDIDATE(MT))
+    IF (.NOT.PRESENT(HALO)) ALLOCATE(REQUEST(0:MT+INBOX))
+    SEEN = .FALSE.
+    DO R = 1,F%COUNT
+       SEEN(F%RINGS(R)%NODE) = .TRUE.
+    END DO
+    DO WHILE (COVERED < TARGET_AREA)
+       R = F%COUNT
+       NUM = 0
+       IF (R == 0) THEN
+          J = OWNED_PLUME_NODE(GLOBAL_ID)
+          IF (J > 0) CALL ADD_NODE(J)
+       ELSE
+          IF (ALLOCATED(REQUEST)) REQUEST = 0
+          DO I = 1,SIZE(F%RINGS(R)%NODE)
+             J = F%RINGS(R)%NODE(I)
+             DO K = 1,NTSN(J)
+                L = NBSN(J,K)
+                IF (L < 1 .OR. L > MT) CYCLE
+                IF (OWNED(L)) THEN
+                   CALL ADD_NODE(L)
+                ELSE IF (PRESENT(HALO)) THEN
+                   HALO = .TRUE.
+                   RETURN
+                ELSE
+                   REQUEST(L) = 1
+                END IF
+             END DO
+          END DO
 # if defined (MULTIPROCESSOR)
-            IF (PAR) THEN
-               CALL AEXCHANGE(TO_OWNER,MYID,NPROCS,REQUEST)
-               DO P = 1,NPROCS
-                  DO I = 1,TO_OWNER(P)%NRCV
-                     IF (REQUEST(TO_OWNER(P)%RCVP(I)) /= 0) CALL ADD_NODE(TO_COPIES(P)%SNDP(I))
-                  END DO
-               END DO
-            END IF
+          IF (PAR .AND. .NOT.PRESENT(HALO)) THEN
+             CALL AEXCHANGE(TO_OWNER,MYID,NPROCS,REQUEST)
+             DO P = 1,NPROCS
+                DO I = 1,TO_OWNER(P)%NRCV
+                   IF (REQUEST(TO_OWNER(P)%RCVP(I)) /= 0) CALL ADD_NODE(TO_COPIES(P)%SNDP(I))
+                END DO
+             END DO
+          END IF
 # endif
-         END IF
-         AREA = SUM(ART1(CANDIDATE(1:NUM)))
+       END IF
+       AREA = SUM(ART1(CANDIDATE(1:NUM)))
 # if defined (MULTIPROCESSOR)
-         IF (PAR) CALL MPI_ALLREDUCE(MPI_IN_PLACE,AREA,1,MPI_F,MPI_SUM,MPI_COMM_WORLD,IERR)
+       IF (PAR .AND. .NOT.PRESENT(HALO)) CALL MPI_ALLREDUCE(MPI_IN_PLACE,AREA,1,MPI_F,MPI_SUM,MPI_COMM_WORLD,IERR)
 # endif
-         IF (AREA <= 0.0_SP) THEN
-            IF (R == 0) CALL FATAL_ERROR("Missing plume source or non-positive area")
-            F%EXHAUSTED = .TRUE.
-            EXIT
-         END IF
-         IF (R == SIZE(F%RINGS)) THEN
-            ALLOCATE(LARGER(2*R))
-            LARGER(1:R) = F%RINGS
-            CALL MOVE_ALLOC(LARGER,F%RINGS)
-         END IF
-         COVERED = COVERED+AREA
-         F%COUNT = R+1
-         F%RINGS(R+1)%NODE = CANDIDATE(1:NUM)
-         F%RINGS(R+1)%AREA = AREA
-         F%RINGS(R+1)%COVERED = COVERED
-      END DO
-    END ASSOCIATE
+       IF (AREA <= 0.0_SP) THEN
+          IF (R == 0) CALL FATAL_ERROR("Missing plume source or non-positive area")
+          F%EXHAUSTED = .TRUE.
+          EXIT
+       END IF
+       IF (R == SIZE(F%RINGS)) THEN
+          ALLOCATE(LARGER(2*R))
+          LARGER(1:R) = F%RINGS
+          CALL MOVE_ALLOC(LARGER,F%RINGS)
+       END IF
+       COVERED = COVERED+AREA
+       F%COUNT = R+1
+       F%RINGS(R+1)%NODE = CANDIDATE(1:NUM)
+       F%RINGS(R+1)%AREA = AREA
+       F%RINGS(R+1)%COVERED = COVERED
+    END DO
   CONTAINS
     SUBROUTINE ADD_NODE(NODE)
       INTEGER, INTENT(IN) :: NODE
@@ -232,7 +272,7 @@ CONTAINS
       NUM = NUM+1
       CANDIDATE(NUM) = NODE
     END SUBROUTINE ADD_NODE
-  END SUBROUTINE EXTEND_FOOTPRINT
+  END SUBROUTINE GROW_FOOTPRINT
 
   ! Normalize local weights by the global covered area. Only the outer
   ! ring can be partially filled. An exhausted component uses its full area.
@@ -241,12 +281,20 @@ CONTAINS
     REAL(SP), INTENT(IN) :: TARGET_AREA
     INTEGER, INTENT(OUT) :: NODES(:), NUM
     REAL(SP), INTENT(OUT) :: WEIGHT(:)
+    CALL RING_WEIGHTS(PATCH(ID),TARGET_AREA,NODES,WEIGHT,NUM)
+  END SUBROUTINE PLUME_WEIGHTS
+
+  SUBROUTINE RING_WEIGHTS(F,TARGET_AREA,NODES,WEIGHT,NUM)
+    TYPE(FOOTPRINT), INTENT(IN) :: F
+    REAL(SP), INTENT(IN) :: TARGET_AREA
+    INTEGER, INTENT(OUT) :: NODES(:), NUM
+    REAL(SP), INTENT(OUT) :: WEIGHT(:)
     INTEGER :: R, FIRST
     REAL(SP) :: COVERED
     NUM = 0
     COVERED = 0.0_SP
-    DO R = 1,PATCH(ID)%COUNT
-       ASSOCIATE(BAND => PATCH(ID)%RINGS(R))
+    DO R = 1,F%COUNT
+       ASSOCIATE(BAND => F%RINGS(R))
          FIRST = NUM+1
          NUM = NUM+SIZE(BAND%NODE)
          NODES(FIRST:NUM) = BAND%NODE
@@ -261,7 +309,7 @@ CONTAINS
        END ASSOCIATE
     END DO
     WEIGHT(1:NUM) = WEIGHT(1:NUM)/COVERED
-  END SUBROUTINE PLUME_WEIGHTS
+  END SUBROUTINE RING_WEIGHTS
 
   ! Local metric coordinates relative to the last trajectory node.
   FUNCTION METRES(J,ORIGIN) RESULT(XY)
