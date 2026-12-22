@@ -37,6 +37,39 @@ the first metre. Their combined entrainment must equal that of three
 individual jets over that metre and two over the next. With wide spacing
 all four jets remain separate.
 
+## CMake on Ubuntu or Debian (including WSL)
+
+The `plume-wsl` preset uses GNU Fortran, Open MPI, Ninja, NetCDF Fortran
+and the local Julian and METIS archives. It requires CMake 3.20 or later.
+From the repository root, with a normal Linux user account:
+
+```sh
+sudo apt update
+sudo apt install build-essential gfortran cmake cmake-curses-gui ninja-build patch pkg-config libnetcdf-dev libnetcdff-dev openmpi-bin libopenmpi-dev
+cmake --preset plume-wsl
+ccmake "$HOME/fvcom-build/plume-wsl"
+cmake --build --preset plume-wsl
+ctest --preset plume-wsl
+```
+
+The build directory is in the Linux home directory. Under WSL the source
+directory can remain on the Windows drive. Use the same build directory
+for subsequent changes with `ccmake`. Press **c** to configure, repeat
+if new options appear, then press **g** to generate. Rerun the build and
+test commands after each change. Use a separate build directory for
+other checkouts.
+
+* `ENABLE_SPHERICAL` is OFF for projected coordinates in metres. Switch it
+  ON for longitude and latitude in degrees.
+* `ENABLE_PLUME_CALCULATED` builds both MTT and lagrangian. Select the
+  model at run time with `PLUME_MODEL`.
+* `ENABLE_MULTIPROCESSOR` enables MPI. The MPI tests use 2 and 4 ranks.
+* `CMAKE_BUILD_TYPE` starts at Debug. Select Release for production.
+
+The executables are in `$HOME/fvcom-build/plume-wsl/FVCOM_source/`.
+Run `./plume_replay --grid` there to verify the coordinate system.
+The main program is named `FVCOM_exe`.
+
 ## Distributed MTT calculation
 
 The source owner integrates the vertical profile with `ADVANCE_PLUME`.

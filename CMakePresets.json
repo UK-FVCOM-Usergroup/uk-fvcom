@@ -1,0 +1,33 @@
+{
+  "version": 2,
+  "configurePresets": [
+    {
+      "name": "plume-wsl",
+      "displayName": "FVCOM plume (GNU Fortran and Open MPI on WSL)",
+      "generator": "Ninja",
+      "binaryDir": "$env{HOME}/fvcom-build/plume-wsl",
+      "cacheVariables": {
+        "CMAKE_Fortran_COMPILER": "mpifort.openmpi",
+        "CMAKE_BUILD_TYPE": "Debug",
+        "ENABLE_PLUME_CALCULATED": "ON",
+        "ENABLE_MULTIPROCESSOR": "ON",
+        "BUILD_TESTING": "ON",
+        "MPIEXEC_PREFLAGS": "--oversubscribe"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "plume-wsl",
+      "configurePreset": "plume-wsl",
+      "jobs": 2
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "plume-wsl",
+      "configurePreset": "plume-wsl",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

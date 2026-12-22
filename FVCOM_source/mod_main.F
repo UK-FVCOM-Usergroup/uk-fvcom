@@ -1921,7 +1921,7 @@ MODULE ALL_VARS
        REAL(SP), ALLOCATABLE,TARGET :: VLCTYQ(:)        !!RIVER DISCHARGE VELOCITY
        
        ! PLUME STUFF                                     ADDED BY QIN, 04/03/2019
-    # if defined (PLUME)
+# if defined (PLUME)
        INTEGER,  ALLOCATABLE,TARGET :: INODEPLM(:)       !!LOCAL PLUME INFLOW NODES
        INTEGER,  ALLOCATABLE,TARGET :: KSIGPLM(:)        !!PLUME RELEASE SIGMA LAYER
        REAL(SP), ALLOCATABLE,TARGET :: QPLMDIS(:)        !!PLUME FLUX DISCHARGE AT CURRENT TIME 
@@ -1930,19 +1930,19 @@ MODULE ALL_VARS
        REAL(SP), ALLOCATABLE,TARGET :: FLXPLM(:,:)       !!PLUME FLUX FROM PLUME MODEL
        REAL(SP), ALLOCATABLE,TARGET :: TPLM(:,:)         !!PLUME TEMP FROM PLUME MODEL
        REAL(SP), ALLOCATABLE,TARGET :: SPLM(:,:)         !!PLUME SALINITY FROM PLUME MODEL
-    # if defined (FABM)
+# if defined (FABM)
        REAL(SP), ALLOCATABLE,TARGET :: FABMPLM(:,:,:)    !!PLUME FABM TRACERS FROM PLUME MODEL
        REAL(SP), ALLOCATABLE,TARGET :: FPLM_TMP(:,:)     !!TEMPORARY PLUME STORAGE (SHOULD NOT BE HERE, STORE IT IN THE MODULE)!!!
-    # endif                   
-    # endif
+# endif
+# endif
 
 
        ! PUMP STUFF
-    # if defined (PUMP)
+# if defined (PUMP)
        INTEGER,  ALLOCATABLE,TARGET :: INODEPUMP(:)       !!LOCAL PUMP NODES
        REAL(SP), ALLOCATABLE,TARGET :: PVDIST(:,:)        !!PUMP VERTICAL DISTRIBUTION
        REAL(SP), ALLOCATABLE,TARGET :: QPUMP(:)           !!PUMP FLUX AT CURRENT TIME                   
-    # endif
+# endif
        
        
        ! SURFACE MET STUFF
@@ -1982,7 +1982,7 @@ MODULE ALL_VARS
 
 # endif   
 
-    # if defined (OFFLINE_SEDIMENT) || (OFFLINE_BIOLOGY)
+# if defined (OFFLINE_SEDIMENT) || (OFFLINE_BIOLOGY)
        REAL(SP), ALLOCATABLE,TARGET :: OFFLINE_U(:,:)  !! OFFLINE U VELOCITY
        REAL(SP), ALLOCATABLE,TARGET :: OFFLINE_V(:,:)  !! OFFLINE V VELOCITY
        REAL(SP), ALLOCATABLE,TARGET :: OFFLINE_W(:,:)  !! OFFLINE W VELOCITY
@@ -1990,16 +1990,16 @@ MODULE ALL_VARS
        REAL(SP), ALLOCATABLE,TARGET :: OFFLINE_T1(:,:) !! OFFLINE TEMPERATURE
        REAL(SP), ALLOCATABLE,TARGET :: OFFLINE_EL(:)   !! OFFLINE ELEVATION
        REAL(SP), ALLOCATABLE,TARGET :: OFFLINE_KH(:,:) !! OFFLINE KH
-    # if defined (GOTM)
+# if defined (GOTM)
        REAL(SP), ALLOCATABLE,TARGET :: OFFLINE_TEPS(:,:) !! OFFLINE TEPS
-    # else
+# else
        REAL(SP), ALLOCATABLE,TARGET :: OFFLINE_Q2(:,:) !! OFFLINE Q2
        REAL(SP), ALLOCATABLE,TARGET :: OFFLINE_Q2L(:,:)!! OFFLINE Q2L
-    # endif
+# endif
        INTEGER , ALLOCATABLE,TARGET :: OFFLINE_WN(:)   !! OFFLINE WET NODES
        INTEGER , ALLOCATABLE,TARGET :: OFFLINE_WC(:)   !! OFFLINE WET CELLS
-    # endif
-    # if defined (OFFLINE_FABM)
+# endif
+# if defined (OFFLINE_FABM)
        REAL(SP), ALLOCATABLE,TARGET :: OFFLINEB_U(:,:)  !! OFFLINE U VELOCITY
        REAL(SP), ALLOCATABLE,TARGET :: OFFLINEB_V(:,:)  !! OFFLINE V VELOCITY
        REAL(SP), ALLOCATABLE,TARGET :: OFFLINEB_W(:,:)  !! OFFLINE W VELOCITY
@@ -2010,18 +2010,18 @@ MODULE ALL_VARS
        REAL(SP), ALLOCATABLE,TARGET :: OFFLINEB_UARD_OBCN(:) !! OFFLINE UARD_OBCN It can't be allocated here
        INTEGER , ALLOCATABLE,TARGET :: OFFLINEB_WN(:)   !! OFFLINE WET NODES
        INTEGER , ALLOCATABLE,TARGET :: OFFLINEB_WC(:)   !! OFFLINE WET CELLS
-    # endif
+# endif
 
     !----------------boundary conditions: meteo conditions-----------------!
-    # if defined (ICE) || (HEATING_CALCULATED) || (HEATING_CALCULATED_GL) || (HEATING_SOLAR)
+# if defined (ICE) || (HEATING_CALCULATED) || (HEATING_CALCULATED_GL) || (HEATING_SOLAR)
        REAL(SP), ALLOCATABLE,TARGET  :: T_AIR(:)         !!BULK AIR TEMPERATURE( deg C ) AT HEIGHT 2(m)
-    # endif
-    # if defined (ICE) || (HEATING_CALCULATED) || (HEATING_CALCULATED_GL)
+# endif
+# if defined (ICE) || (HEATING_CALCULATED) || (HEATING_CALCULATED_GL)
        REAL(SP), ALLOCATABLE,TARGET  :: RH_AIR(:)        !!RELATIVE HUMIDITY
        REAL(SP), ALLOCATABLE,TARGET  :: DLW_AIR(:)       !!DOWNWARD LONGWAVE RADIATION
        REAL(SP), ALLOCATABLE,TARGET  :: DSW_AIR(:)       !!DOWNWARD SHORTWAVE RADIATION
-    # endif
-    # if defined (OBSICE)
+# endif
+# if defined (OBSICE)
        REAL(SP), ALLOCATABLE,TARGET  :: ICE_COV(:)        !!ICE COVER FROM OBSERVATIONS
        REAL(SP), ALLOCATABLE,TARGET  :: ICE_TIK(:)        !!ICE COVER FROM OBSERVATIONS
        REAL(SP), ALLOCATABLE,TARGET  :: FMELT(:)          !!HEAT FLUX FOR MELTING
@@ -2060,8 +2060,8 @@ MODULE ALL_VARS
                 ! L = 330000.0 [J K^-1], latent heat of fusion for seawater 
                 ! L = 334000.0 freshwater
 
-    # endif
-    # if defined (ICE)
+# endif
+# if defined (ICE)
        REAL(SP), ALLOCATABLE,TARGET  :: QA_AIR(:)        !!SPECIFIC HUMIDITY  (KG/KG)
     !   REAL(SP), ALLOCATABLE,TARGET  :: CLOUD(:)         !!Total Cloud Cover
        REAL(SP), ALLOCATABLE,TARGET  :: WSSURF(:)        !!  sea surface salinity    flux
@@ -2072,7 +2072,7 @@ MODULE ALL_VARS
        REAL(SP), ALLOCATABLE,TARGET :: QPICE(:)         !!SURFACE ice volume FOR INT
     !!============yding end===========================================================
 
-    #   if defined (ICE_EMBEDDING)
+#   if defined (ICE_EMBEDDING)
        REAL(SP), ALLOCATABLE,TARGET :: QFLICE(:)         !!water volume FOR INT
 
        REAL(SP), ALLOCATABLE,TARGET :: QTHICE(:)         !!ice thickness in the water
@@ -2081,18 +2081,18 @@ MODULE ALL_VARS
        REAL(SP), ALLOCATABLE,TARGET :: QTHICE_incr(:)    !!ice thickness increament
        REAL(SP), ALLOCATABLE,TARGET :: QTHICE1(:)         !!ice thickness in the water
 
-    #   endif
+#   endif
 
-    # endif
-    # if defined (AIR_PRESSURE) || (HEATING_CALCULATED) || (HEATING_CALCULATED_GL) || (PLUME) || (PLUME_CALCULATED) 
+# endif
+# if defined (AIR_PRESSURE) || (HEATING_CALCULATED) || (HEATING_CALCULATED_GL) || (PLUME) || (PLUME_CALCULATED)
        REAL(SP), ALLOCATABLE,TARGET  :: PA_AIR(:)        !!SURFACE PRESSURE
-    # endif
-    # if defined (ICE) || (HEATING_SOLAR)
+# endif
+# if defined (ICE) || (HEATING_SOLAR)
        REAL(SP), ALLOCATABLE,TARGET  :: CLOUD(:)         !!Total Cloud Cover
-    # endif
-    # if defined (HEATING_SOLAR)
+# endif
+# if defined (HEATING_SOLAR)
        REAL(SP), ALLOCATABLE,TARGET  :: TDEW(:)         !!Dew Point
-    # endif
+# endif
 
     !-----------------------2-d flow fluxes--------------------------------------------!
 
@@ -2135,12 +2135,12 @@ MODULE ALL_VARS
        REAL(SP), ALLOCATABLE,TARGET :: Q2(:,:)        !2 X TURBULENT KINETIC ENERGY AT NODES
        REAL(SP), ALLOCATABLE,TARGET :: L(:,:)         !TURBULENT LENGTH MACROSCALE 
        REAL(SP), ALLOCATABLE,TARGET :: Q2L(:,:)       !2 X TURBULENT KE X LENGTH AT NODES
-    #  if defined (GOTM)
+#  if defined (GOTM)
       REAL(SP), ALLOCATABLE,TARGET :: TKE(:,:)       !TURBULENT KINETIC ENERGY AT NODES
       REAL(SP), ALLOCATABLE,TARGET :: TKEF(:,:)      !TURBULENT KINETIC ENERGY AT PREVIOUS TIME
       REAL(SP), ALLOCATABLE,TARGET :: TEPS(:,:)      !TURBULENT DISSIPATION AT NODES
       REAL(SP), ALLOCATABLE,TARGET :: TEPSF(:,:)     !TURBULENT DISSIPATION AT PREVIOUS TIME
-    #  endif
+#  endif
       REAL(SP), ALLOCATABLE,TARGET :: KM(:,:)        !TURBULENT EDDY VISCOSITY FOR MOMENTUM 
       REAL(SP), ALLOCATABLE,TARGET :: KH(:,:)        !TURBULENT DIFFUSIVITY FOR SALINITY/TEMP 
       REAL(SP), ALLOCATABLE,TARGET :: KQ(:,:)        !TURBULENT DIFFUSIVITY FOR Q2/Q2L 
@@ -2212,7 +2212,7 @@ MODULE ALL_VARS
 
       REAL(SP), ALLOCATABLE,TARGET :: HYW(:,:)
 
-    # if defined (EQUI_TIDE)
+# if defined (EQUI_TIDE)
       INTEGER,  ALLOCATABLE :: EQUI_ID(:)
       REAL*8,   ALLOCATABLE :: EQUI_VN(:)
       REAL*8,   ALLOCATABLE :: EQUI_U(:,:)
@@ -2239,7 +2239,7 @@ MODULE ALL_VARS
       END TYPE ASTR
 
       TYPE(ASTR) EQUI_ASTR(8)
-    # endif
+# endif
 
     CONTAINS
 
@@ -2329,11 +2329,11 @@ MODULE ALL_VARS
        logical,intent(in) :: dbg_set
        INTEGER NCT,NDB
     !==============================================================================!
-    # if !defined (DOUBLE_PRECISION)
+# if !defined (DOUBLE_PRECISION)
        NDB = 1       !!GWC BASE THIS ON KIND
-    # else
+# else
        NDB = 2
-    # endif
+# endif
 
        NCT = NT*3 ! A DIMENSION USED FOR ALLOCATION!
        

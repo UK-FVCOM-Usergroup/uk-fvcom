@@ -188,32 +188,46 @@ target_sources(fvcom
 find_package(NetCDF COMPONENTS Fortran REQUIRED)
 target_link_libraries(fvcom PUBLIC NetCDF::NetCDF_Fortran)
 
-# we need to do this differently but now just happy that this links
-include(ExternalProject)
-foreach(_name julian metis)
-  ExternalProject_Add(${_name}
-    URL ${CMAKE_CURRENT_SOURCE_DIR}/libs/${_name}.tgz
-    DOWNLOAD_DIR ${CMAKE_CURRENT_BINARY_DIR}
-    SOURCE_DIR ${CMAKE_CURRENT_BINARY_DIR}/${_name}
-    BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/${_name}
-    PATCH_COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/libs/patch-${_name}.sh
-       ${CMAKE_CURRENT_SOURCE_DIR}
-       ${CMAKE_CURRENT_SOURCE_DIR}/libs/${_name}
-       ${CMAKE_CURRENT_BINARY_DIR}/${_name}
-    CONFIGURE_COMMAND ""
-    INSTALL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/libs/${_name}
-    )
+# The .F files are preprocessed free-form Fortran. Keep these options off
+# the bundled Julian library, which contains fixed-form .for files.
+target_compile_options(fvcom PUBLIC
+  $<$<COMPILE_LANG_AND_ID:Fortran,GNU>:-ffree-form;-ffree-line-length-none>
+  $<$<COMPILE_LANG_AND_ID:Fortran,Intel,IntelLLVM>:-free>)
+if(CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
+  target_compile_definitions(fvcom PUBLIC GFORTRAN)
+  if(CMAKE_Fortran_COMPILER_VERSION VERSION_GREATER_EQUAL 10)
+    target_compile_options(fvcom PUBLIC
+      $<$<COMPILE_LANGUAGE:Fortran>:-fallow-argument-mismatch>)
+  endif()
+endif()
+
+# Use the FVCOM versions, including the Fortran partition wrapper. Build
+# from local archives in the build tree without running the site's make.inc.
+include(FetchContent)
+if(POLICY CMP0135)
+  cmake_policy(SET CMP0135 NEW)
+endif()
+find_program(PATCH_EXECUTABLE patch REQUIRED)
+FetchContent_Declare(fvcom_julian URL "${CMAKE_CURRENT_SOURCE_DIR}/libs/julian.tgz")
+FetchContent_Declare(fvcom_metis
+  URL "${CMAKE_CURRENT_SOURCE_DIR}/libs/metis.tgz"
+  PATCH_COMMAND "${PATCH_EXECUTABLE}" -p2 -i "${CMAKE_CURRENT_SOURCE_DIR}/libs/metis-4.0.patch")
+FetchContent_MakeAvailable(fvcom_julian fvcom_metis)
+
+set(julian_sources dates.c format.c juldates.c leapsecs.c parse.c seconds.c
+  tai_et.c utc_tai.c fortran.c rlerrors.c rlmemory.c fjulian.for fstrings.for)
+list(TRANSFORM julian_sources PREPEND "${fvcom_julian_SOURCE_DIR}/")
+add_library(fvcom_julian STATIC ${julian_sources})
+target_include_directories(fvcom_julian PUBLIC "${fvcom_julian_SOURCE_DIR}")
+
+file(GLOB metis_sources "${fvcom_metis_SOURCE_DIR}/*.c")
+list(REMOVE_ITEM metis_sources "${fvcom_metis_SOURCE_DIR}/metis_source.c")
+add_library(fvcom_metis STATIC ${metis_sources})
+target_include_directories(fvcom_metis PRIVATE "${fvcom_metis_SOURCE_DIR}")
+foreach(lib fvcom_metis fvcom_julian)
+  set_target_properties(${lib} PROPERTIES C_STANDARD 90 C_EXTENSIONS ON)
 endforeach()
-
-# we need to do this differently but now just happy that this links
-target_include_directories(fvcom PUBLIC libs/julian/include)
-target_link_libraries(fvcom PUBLIC ${CMAKE_CURRENT_BINARY_DIR}/julian/libjulian.a)
-add_dependencies(fvcom julian)
-
-# we need to do this differently but now just happy that this links
-target_link_libraries(fvcom PUBLIC ${CMAKE_CURRENT_BINARY_DIR}/metis/libmetis.a)
-add_dependencies(fvcom metis)
-
+target_link_libraries(fvcom PUBLIC fvcom_julian fvcom_metis)
 
 add_executable(FVCOM_exe fvcom.F)
 target_link_libraries(FVCOM_exe PRIVATE fvcom)
@@ -223,23 +237,38 @@ target_link_libraries(FVCOM_exe PRIVATE fvcom)
 # options
 
 
-option(ENABLE_PLUME_CALCULATED "Enable calculated plume discharge" OFF)
-if(ENABLE_PLUME_CALCULATED)
-  target_sources(fvcom PRIVATE mod_plume_grid.F mod_plume.F)
-  target_compile_definitions(fvcom PUBLIC PLUME PLUME_CALCULATED)
-endif()
-
-option(ENABLE_DOUBLE_PRECISION "Enable DOUBLE_PRECISION" OFF)
-if(ENABLE_DOUBLE_PRECISION)
-  target_compile_definitions(fvcom PUBLIC DOUBLE_PRECISION)
-endif()
-
-
 option(ENABLE_MULTIPROCESSOR "Enable MULTIPROCESSOR" ON)
 if(ENABLE_MULTIPROCESSOR)
   find_package(MPI REQUIRED COMPONENTS Fortran)
   target_compile_definitions(fvcom PUBLIC MULTIPROCESSOR)
   target_link_libraries(fvcom PUBLIC MPI::MPI_Fortran)
+endif()
+
+
+option(ENABLE_PLUME_CALCULATED "Enable calculated plume discharge" OFF)
+if(ENABLE_PLUME_CALCULATED)
+  target_sources(fvcom PRIVATE mod_plume_grid.F mod_plume.F)
+  target_compile_definitions(fvcom PUBLIC PLUME PLUME_CALCULATED)
+  add_executable(plume_replay testing/plume/replay.F)
+  target_link_libraries(plume_replay PRIVATE fvcom)
+  if(BUILD_TESTING)
+    add_executable(plume_regression testing/plume/regression.F)
+    target_link_libraries(plume_regression PRIVATE fvcom)
+    add_test(NAME plume_regression COMMAND plume_regression)
+    if(ENABLE_MULTIPROCESSOR AND MPIEXEC_EXECUTABLE)
+      foreach(n 2 4)
+        add_test(NAME plume_mpi_${n}
+          COMMAND "${MPIEXEC_EXECUTABLE}" ${MPIEXEC_NUMPROC_FLAG} ${n}
+            ${MPIEXEC_PREFLAGS} $<TARGET_FILE:plume_regression> ${MPIEXEC_POSTFLAGS})
+        set_tests_properties(plume_mpi_${n} PROPERTIES PROCESSORS ${n})
+      endforeach()
+    endif()
+  endif()
+endif()
+
+option(ENABLE_DOUBLE_PRECISION "Enable DOUBLE_PRECISION" OFF)
+if(ENABLE_DOUBLE_PRECISION)
+  target_compile_definitions(fvcom PUBLIC DOUBLE_PRECISION)
 endif()
 
 
@@ -291,6 +320,7 @@ endif()
 
 option(ENABLE_PROJ "Enable PROJ" OFF)
 if(ENABLE_PROJ)
+  include(ExternalProject)
   set(_name proj)
   ExternalProject_Add(${_name}
     URL ${CMAKE_CURRENT_SOURCE_DIR}/libs/${_name}.tgz
