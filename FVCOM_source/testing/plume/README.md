@@ -138,12 +138,11 @@ sigma layer centre with the flow rate from `plume_flux`. Zero and negative
 discharges are inactive. No Python dependency or extra forcing variables
 are required.
 
-### Radius per pipe (patch 09)
+### Radius per pipe
 
 Specify a positive `PIPE_RADIUS` in metres in each `&NML_PLUME` block in
 `PLUME_INFO_FILE`. Both `MTT` and `lagrangian` use the local pipe radius.
-With prescribed velocity this sets the discharge and initial diameter.
-With prescribed discharge it sets the initial speed. The Lagrangian plume
+The radius and time-dependent discharge set the initial speed. The Lagrangian plume
 path limit in metres also scales with the individual diameter.
 
 A legacy `PIPE_RADIUS` in `&NML_PLUME_CALCULATED` applies only to pipes
@@ -152,12 +151,11 @@ in the source file. Missing radii without a fallback and nonpositive
 or nonfinite pipe radii cause an input error. Diffuser ports retain
 `PLUME_DIFFUSOR_RADIUS` in the run namelist.
 
-### Pipe velocity and height above the bed
+### Pipe angles, discharge and height above the bed
 
-With `lagrangian` and the diffuser disabled, the file named by
-`PLUME_INFO_FILE` in `&NML_PLUME_TYPE` can specify a different fixed
-velocity vector and height for each pipe. Replace the example NetCDF
-name, path and global node with values from your case.
+For `lagrangian` with the diffuser disabled, specify a fixed orientation per
+pipe in `PLUME_INFO_FILE`. The example represents a horizontal eastward jet,
+2.5 m above the bed, with an internal diameter of 0.20 m.
 
 ```fortran
 &NML_PLUME
@@ -165,43 +163,38 @@ name, path and global node with values from your case.
  PLUME_FILE = 'plume.nc',
  PLUME_GRID_LOCATION = 1234,
  PIPE_RADIUS = 0.10,
- PLUME_U = 1.2,
- PLUME_V = 0.0,
- PLUME_W = 0.3,
  PLUME_F = 2.5,
+ PLUME_VERTICAL_ANGLE = 0.,
+ PLUME_HORIZONTAL_ANGLE = 90.,
 /
 ```
 
-The pipe centre is f metres above the local seabed. A positive `PLUME_F`
-replaces `PLUME_SIGMA_LAYER`. The owner computes depth D(t) - f at each
-model update and locates the containing layer using the sigma interfaces.
-There is no rounding to the layer centre. An active pipe requires
-0 < f < D(t). An exposed pipe stops the run with an error.
+* `PLUME_VERTICAL_ANGLE` is elevation in degrees above horizontal,
+  ranging from -90 (down) through 0 (horizontal) to +90 (up, default).
+* `PLUME_HORIZONTAL_ANGLE` is the direction of travel in degrees clockwise
+  from model north. North is 0 (default) or 360, east 90, south 180 and west
+  270. Spherical coordinates use east and north. In Cartesian coordinates
+  +x and +y define grid east and grid north. Convert true bearings to grid
+  bearings before use on a rotated or projected grid.
+* Use `PLUME_SIGMA_LAYER` for a layer centre or `PLUME_F` for metres above
+  the seabed. A positive height takes precedence. The owner computes
+  D(t) - f using the local water column at each update. An active pipe
+  requires 0 < f < D(t). A pipe above the surface stops the run.
+* Set the volume flow Q0(t) in `plume_flux` (m³/s per pipe). Zero or negative
+  values turn off a pipe. FVCOM selects the nearest forcing record. Both
+  the trajectory and the external temperature, salt and FABM loads use
+  this flow. Specify concentrations in the file. At 0.05 m³/s the example
+  has an initial speed of 1.592 m/s. Halving Q0 halves that speed and each
+  external load at constant concentration. No ambient velocity is added at
+  the nozzle. The pipe area is normal to the jet.
 
-U, V and W are the actual water velocity in m/s in the FVCOM frame.
-U and V follow the model x and y axes (east and north for a spherical
-grid). W is positive upward, zero for a horizontal pipe and negative
-downward. The reference is the fixed grid, with no addition of ambient
-current at the nozzle. Omitted components default to zero. Provide a
-nonzero vector. Each `PIPE_RADIUS` is measured normal to the jet.
-
-    Q0 = pi * PIPE_RADIUS**2 * sqrt(U**2 + V**2 + W**2)
-
-At 0.10 m radius the example has Q0 = 0.03886 m³/s when active.
-A positive `plume_flux` activates the full prescribed velocity. Zero or
-negative values turn the source off. The positive magnitude is ignored.
-Temperature, salinity and any tracer concentrations come from the file.
-The effective Q0 is used for both entrainment calculations and FVCOM
-source budgets. To retain time-varying discharge for another source,
-omit `PLUME_U`, `PLUME_V`, `PLUME_W` and `PLUME_F`, keep `PIPE_RADIUS`
-and supply the original `PLUME_SIGMA_LAYER`.
-
-Rebuild all objects after patch 09 because the Fortran source type changed.
-Regression cases cover horizontal flow, both signs of vertical velocity,
-changing water depth, bed contact, switching off, mixed source types and
-partition crossings. At 1.2 m/s, two pipes of radius 0.10 and 0.20 m
-must deliver 37.70 and 150.80 L/s. With a ten-diameter limit the neutral
-jets travel 2 and 4 m, respectively.
+Rebuild all objects after changing PLUMETYPE. Remove PLUME_U, PLUME_V
+and PLUME_W from old namelists. To retain a previous direction, use
+elevation = atan2(W, hypot(U,V)) and bearing = atan2(U,V), converted
+to degrees with the bearing wrapped into [0,360). Use bearing zero for a
+vertical pipe. Replace any unit on/off flags with physical discharges
+before using old forcing files. Existing sigma sources without angles
+remain vertical. MTT and diffuser sources retain their vertical settings.
 
 With `PLUME_DIFFUSOR_ON`, supply an integer `PLUME_DIFFUSOR_UP` of at least
 one, zero `PLUME_DIFFUSOR_DOWN`, port radius `PLUME_DIFFUSOR_RADIUS` and
@@ -220,7 +213,8 @@ The instantaneous trajectory uses a snapshot of the flow. With n identical
 ports, total volume flux Q, velocity v (up positive), speed V, local
 horizontal current a augmented by zero vertical velocity, and C = T or S,
 
-    v0 = (0,0,Q0/(n*pi*r0²)) or the prescribed pipe velocity
+    e = elevation in radians, a0 = bearing in radians
+    v0 = Q0/(n*pi*r0²) * (cos(e)*sin(a0), cos(e)*cos(a0), sin(e))
     b = sqrt(Q/(n*pi*V))
     dx/dt = v                         ds/dt = V
     dQ/dt = E                         d(Q*C)/dt = E*Cambient
@@ -345,6 +339,11 @@ without mpirun. It uses a single serial submesh even in an MPI build.
 `plume_replay --grid` reports which coordinates fvtools should send.
 
 The Python caller prepares one wet, ice-free snapshot and one source on stdin.
+With protocol 2 the source line contains node, sigma layer, radius, height,
+elevation and bearing, in that order. Use -1 for the unused depth selector.
+The next line starts with the actual flow in m³/s. Protocol 1 only supports
+legacy sigma sources with a zero velocity vector. Convert velocity sources
+to protocol 2 before replaying.
 The executable calls UPDATE_PLUMES_CALCULATED with an optional output unit.
 Normal time steps omit this argument and write no diagnostic stream.
 Each POINT contains the local node, layer, incremental x and y offsets (m),
@@ -352,7 +351,7 @@ depth (m), single-jet radius (m), total flow (m³/s) and active jet count.
 MTT reports reached layer centres. The Lagrangian model reports the nozzle and
 each completed step. END records the actual local outlet node, layer and
 termination criterion. The Python reader maps nodes back to global IDs.
-END describes the trajectory centre only. Protocol 1 supplies adjacency
+END describes the trajectory centre only. The replay protocol supplies adjacency
 without triangle connectivity, so its diagnostic run uses the central
 column for the terminal vertical distribution. Use the full FVCOM mesh
 for the spatial release weights.

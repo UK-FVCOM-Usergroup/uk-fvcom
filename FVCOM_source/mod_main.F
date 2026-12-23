@@ -741,7 +741,9 @@ MODULE CONTROL
     REAL(SP), PARAMETER :: PIPE_RADIUS_UNSET = -HUGE(1._SP)
     REAL(SP) :: PIPE_RADIUS = 0._SP
     ! Positive F selects a pipe centre fixed above the bed (m).
-    REAL(SP) :: PLUME_F=-1._SP, PLUME_U=0._SP, PLUME_V=0._SP, PLUME_W=0._SP
+    REAL(SP) :: PLUME_F=-1._SP
+    ! Degrees above horizontal and clockwise from grid north.
+    REAL(DP) :: PLUME_VERTICAL_ANGLE=90._DP, PLUME_HORIZONTAL_ANGLE=0._DP
 # endif
     
 
@@ -750,7 +752,7 @@ MODULE CONTROL
          & PLUME_FILE,                      &
          & PLUME_GRID_LOCATION,             &       
 # if defined (PLUME_CALCULATED)
-         & PIPE_RADIUS, PLUME_F, PLUME_U, PLUME_V, PLUME_W, &
+         & PIPE_RADIUS, PLUME_F, PLUME_VERTICAL_ANGLE, PLUME_HORIZONTAL_ANGLE, &
 # endif
          & PLUME_SIGMA_LAYER
 
@@ -763,7 +765,8 @@ MODULE CONTROL
        INTEGER LOCATION
        INTEGER SIGLAYER
 # if defined (PLUME_CALCULATED)
-       REAL(SP) :: RADIUS=PIPE_RADIUS_UNSET, HEIGHT=-1._SP, VELOCITY(3)=0._SP
+       REAL(SP) :: RADIUS=PIPE_RADIUS_UNSET, HEIGHT=-1._SP
+       REAL(DP) :: VERTICAL_ANGLE=90._DP, HORIZONTAL_ANGLE=0._DP
 # endif
     end type PLUMETYPE
 

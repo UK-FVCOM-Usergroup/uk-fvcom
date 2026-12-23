@@ -924,12 +924,15 @@ CONTAINS
 # if defined (PLUME_CALCULATED)
           PIPE_RADIUS = PIPE_RADIUS_UNSET
           PLUME_F = -1._SP
-          PLUME_U = 0._SP
-          PLUME_V = 0._SP
-          PLUME_W = 0._SP
+          PLUME_VERTICAL_ANGLE = 90._DP
+          PLUME_HORIZONTAL_ANGLE = 0._DP
           PLUME_SIGMA_LAYER = -1
 # endif
           READ(UNIT=PLUMENMLUNIT, NML=NML_PLUME,IOSTAT=ios)
+# if defined (PLUME_CALCULATED)
+          IF (ios > 0) CALL FATAL_ERROR("Invalid NML_PLUME. Replace PLUME_U/V/W with", &
+               "PLUME_VERTICAL_ANGLE and PLUME_HORIZONTAL_ANGLE in "//TRIM(PLUME_INFO_FILE))
+# endif
 
           if (IOS /= 0 ) exit
           I = I +1
@@ -942,7 +945,8 @@ CONTAINS
 # if defined (PLUME_CALCULATED)
           PLUMES(i)%RADIUS=PIPE_RADIUS
           PLUMES(i)%HEIGHT=PLUME_F
-          PLUMES(i)%VELOCITY=[PLUME_U,PLUME_V,PLUME_W]
+          PLUMES(i)%VERTICAL_ANGLE=PLUME_VERTICAL_ANGLE
+          PLUMES(i)%HORIZONTAL_ANGLE=PLUME_HORIZONTAL_ANGLE
 # endif
        END DO
 

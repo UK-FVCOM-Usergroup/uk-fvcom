@@ -345,7 +345,6 @@ contains
   ! ranks node 1 and node 2 have different owners, both with ghost copies.
   subroutine terminal_cases
     real(dp) :: weights(3,30),fraction,centre,radius,flux
-    real(sp) :: q(1)
     numplm_gl = 1
     vx(1:3) = [0,6,3]
     vy(1:3) = [0,0,6]
@@ -400,10 +399,11 @@ contains
     ! ring has only node 1. This must hold on the two MPI owners too.
     inodeplm(1) = 1
     plumes(1)%height = 20
-    plumes(1)%velocity = [3._sp,1._sp,0._sp]
+    plumes(1)%vertical_angle = 0
+    plumes(1)%horizontal_angle = atan2(3._dp,1._dp)/deg2rad
     lagrangian_max_sd = sqrt(10._sp)/(2*plumes(1)%radius)
-    q = real(pi*plumes(1)%radius**2*sqrt(10._dp),sp)
-    call run_case(q)
+    qplmdis(1) = real(pi*plumes(1)%radius**2*sqrt(10._dp),sp)
+    call run_case
     if (any(flxplm(2,5:6)<=0) .or. any(flxplm(3,:)/=0)) error stop 'terminal flux coupling'
     ! The neighbour starts at x=3. For a jet along y the section is
     ! in the x-depth plane. The edge must reach the submerged corner,
@@ -420,7 +420,7 @@ contains
          error stop 'unmerged jet radius'
     ! The same trajectory as above now contacts the shoal before the
     ! centre reaches the face. The terminal water and tracer budgets hold.
-    call run_case(q)
+    call run_case
     if (serial) then
        call bed_trace(centre,radius,flux)
        if (abs(centre-10._dp)>1.e-6_dp .or. radius<=0.4_dp) error stop 'shoal trajectory'
@@ -449,18 +449,18 @@ contains
   subroutine bed_cases(flow)
     real(sp), intent(in) :: flow
     real(dp) :: centre,radius,flux
-    real(sp) :: velocity(3),height
-    velocity = plumes(1)%velocity
-    height = plumes(1)%height
+    type(plumetype) :: saved_pipe
+    saved_pipe = plumes(1)
     ! Neutral water and zero current keep the direction fixed. Verify
     ! the geometry with the actual last POINT, not just the release layer.
     if (serial) then
        call bed_trace(centre,radius,flux)
        if (abs(centre+0.6_dp*radius-30)>1.e-6_dp .or. centre>=30) error stop 'inclined bed contact'
     end if
-    plumes(1)%velocity = [1._sp,0._sp,0._sp]
+    plumes(1)%vertical_angle = 0
+    plumes(1)%horizontal_angle = 90
     plumes(1)%height = 0.25_sp
-    call run_case([flow])
+    call run_case
     if (any(flxplm(3,:)/=0)) error stop 'horizontal bed contact'
     if (serial) then
        call bed_trace(centre,radius,flux)
@@ -469,20 +469,19 @@ contains
        if (abs(flux-2.5_dp*flow)>1.e-6_dp) error stop 'flow at contact'
     end if
     plumes(1)%height = plumes(1)%radius
-    call run_case([flow])
+    call run_case
     if (serial) then
        call bed_trace(centre,radius,flux)
        if (abs(flux-flow)>1.e-7_dp) error stop 'nozzle already touching'
     end if
-    plumes(1)%velocity = [0._sp,0._sp,-1._sp]
+    plumes(1)%vertical_angle = -90
     plumes(1)%height = 1.5_sp
-    call run_case([flow])
+    call run_case
     if (serial) then
        call bed_trace(centre,radius,flux)
        if (abs(centre-30)>1.e-7_dp) error stop 'vertical bed contact'
     end if
-    plumes(1)%velocity = velocity
-    plumes(1)%height = height
+    plumes(1) = saved_pipe
     if (msr) print *, 'plume rim contact with bed passed'
   end subroutine bed_cases
 
@@ -510,6 +509,16 @@ contains
   subroutine pipe_cases
     character(len=160) :: record
     real(sp) :: q(2)
+    real(dp) :: dir(3)
+    if (any(pipe_direction(0._dp,0._dp) /= [0,1,0])) error stop 'north'
+    if (any(pipe_direction(0._dp,90._dp) /= [1,0,0])) error stop 'east'
+    if (any(pipe_direction(0._dp,180._dp) /= [0,-1,0])) error stop 'south'
+    if (any(pipe_direction(0._dp,270._dp) /= [-1,0,0])) error stop 'west'
+    if (any(pipe_direction(0._dp,360._dp) /= [0,1,0])) error stop 'bearing wrap'
+    if (any(pipe_direction(90._dp,123._dp) /= [0,0,1])) error stop 'vertical up'
+    if (any(pipe_direction(-90._dp,123._dp) /= [0,0,-1])) error stop 'vertical down'
+    dir = pipe_direction(30._dp,45._dp)
+    if (maxval(abs(dir-[sqrt(0.375_dp),sqrt(0.375_dp),0.5_dp])) > 1.e-14_dp) error stop 'inclined NE'
     ! The preceding test rotated the grid into the y direction.
     s1 = 34
     t1 = 8
@@ -519,27 +528,38 @@ contains
     splmdis = 34
     tplmdis = 8
     ksigplm = -1
-    qplmdis = 1
     lagrangian_max_sd = 10
-    record = '&NML_PLUME PLUME_GRID_LOCATION=2, PIPE_RADIUS=0.10, PLUME_F=2.5, PLUME_U=0., PLUME_V=1.2, PLUME_W=0. /'
+    record = '&NML_PLUME PLUME_GRID_LOCATION=2, PIPE_RADIUS=0.10, PLUME_F=2.5, ' // &
+         'PLUME_VERTICAL_ANGLE=0., PLUME_HORIZONTAL_ANGLE=0. /'
     read(record,nml=nml_plume)
     inodeplm(1) = plume_grid_location
     plumes(1)%radius = pipe_radius
     plumes(1)%height = plume_f
-    plumes(1)%velocity = [plume_u,plume_v,plume_w]
+    plumes(1)%vertical_angle = plume_vertical_angle
+    plumes(1)%horizontal_angle = plume_horizontal_angle
     call check_pipe_source(plumes(1))
-    q = real(pi*0.1_dp**2*1.2_dp,sp)
-    call run_case(q)
+    qplmdis = real(pi*0.1_dp**2*1.2_dp,sp)
+    call run_case
     if (flxplm(3,28) <= 0 .or. flxplm(2,28) >= 0) error stop 'horizontal pipe failed'
     reference = flxplm
-    qplmdis = 0.003_sp
-    call run_case(q)
-    if (any(flxplm /= reference)) error stop 'positive gate changed velocity source'
-    plumes(1)%velocity(2) = -1.2_sp
-    call run_case(q)
+    qplmdis = qplmdis*0.5_sp
+    call run_case
+    ! For this neutral jet in still water, the same path carries half the flow.
+    if (abs(flxplm(3,28)-0.5_sp*reference(3,28)) > 1.e-5_sp*abs(reference(3,28))) &
+         error stop 'horizontal pipe ignored Q change'
+    ! Same direction at the equivalent sigma centre.
+    plumes(1)%height = -1
+    ksigplm(1) = 28
+    call check_pipe_source(plumes(1))
+    call run_case
+    if (flxplm(3,28) <= 0) error stop 'angle at sigma layer'
+    plumes(1)%height = 2.5_sp
+    ksigplm(1) = -1
+    plumes(1)%horizontal_angle = 180
+    call run_case
     if (flxplm(1,28) <= 0) error stop 'negative v'
     d = 60
-    call run_case(q)
+    call run_case
     if (flxplm(1,29) <= 0) error stop 'fixed height at changed depth'
     d = 30
 
@@ -549,33 +569,33 @@ contains
     vy = 0
     lon = lat
     lat = 0
-    plumes(1)%velocity = [0.6_sp,0._sp,0.8_sp]
-    q = real(pi*0.1_dp**2,sp)
-    call run_case(q)
+    plumes(1)%vertical_angle = atan2(4._dp,3._dp)/deg2rad
+    plumes(1)%horizontal_angle = 90
+    qplmdis = real(pi*0.1_dp**2,sp)
+    call run_case
     if (flxplm(3,26) <= 0) error stop 'tilted pipe failed'
-    plumes(1)%velocity(3) = -0.8_sp
-    call run_case(q)
+    plumes(1)%vertical_angle = -plumes(1)%vertical_angle
+    call run_case
     if (flxplm(3,30) <= 0) error stop 'downward pipe failed'
     plumes(1)%height = 1.5_sp
-    call run_case(q)
+    call run_case
     ! The lower edge now touches at x=0.963 m, before the node switch
     ! at 1 m. Waiting for centreline contact would release at node 3.
     if (flxplm(2,30) <= 0 .or. any(flxplm(3,:) /= 0)) error stop 'late bed intersection'
-    call bed_cases(q(1))
+    call bed_cases(qplmdis(1))
     qplmdis = 0
     call run_case
-    if (any(flxplm /= 0)) error stop 'zero gate left pipe active'
+    if (any(flxplm /= 0)) error stop 'zero Q left pipe active'
 
-    ! A velocity source and a conventional flux source coexist.
+    ! Inclined bed-relative and vertical sigma sources coexist.
     plumes(1)%height = 2.5_sp  ! keep this routing check clear of the bed
     numplm_gl = 2
     inodeplm = [2,1]
     ksigplm = [-1,10]
-    qplmdis = [1._sp,0.02_sp]
-    q(2) = qplmdis(2)
+    qplmdis = [real(pi*0.1_dp**2,sp),0.02_sp]
     splmdis = [32._sp,33._sp]
     tplmdis = [11._sp,9._sp]
-    call run_case(q)
+    call run_case
     if (maxval(flxplm(1,:)) <= 0 .or. maxval(flxplm(3,:)) <= 0) error stop 'mixed pipe modes'
     ! Equal speeds, different pipe areas. With a ten-diameter limit the
     ! two neutral vertical jets must travel 2 m and 4 m respectively.
@@ -584,18 +604,19 @@ contains
     plumes(2)%radius = pipe_radius
     inodeplm = [1,plume_grid_location]
     plumes%height = 6.5_sp
-    plumes(1)%velocity = [0._sp,0._sp,1.2_sp]
-    plumes(2)%velocity = plumes(1)%velocity
+    plumes%vertical_angle = 90
+    plumes%horizontal_angle = 0
     ksigplm = -1
     splmdis = 34
     tplmdis = 8
     q = real(pi*1.2_dp*[0.1_dp,0.2_dp]**2,sp)
-    call run_case(q)
+    qplmdis = q
+    call run_case
     if (maxloc(flxplm(1,:),1) /= 22 .or. maxloc(flxplm(3,:),1) /= 20) error stop 'pipe diameter limit'
     if (abs(sum(flxplm(1,:))-q(1)) > 1.e-6_sp .or. abs(sum(flxplm(3,:))-q(2)) > 1.e-6_sp) &
          error stop 'individual pipe flow'
     if (msr) print *, 'pipe flows (m3/s)',sum(flxplm(1,:)),sum(flxplm(3,:))
-    if (msr) print *, 'pipe vector, height and radius tests passed'
+    if (msr) print *, 'pipe angles, flow, height and radius tests passed'
   end subroutine pipe_cases
 
 # if defined (MULTIPROCESSOR)
@@ -635,14 +656,11 @@ contains
        if (step >= size(levels)-1) plume_model = 'lagrangian'
        if (step == size(levels)) then
           plumes(1)%height = 3.5_sp
-          plumes(1)%velocity = [1._sp,0._sp,0.2_sp]
+          plumes(1)%vertical_angle = atan(0.2_dp)/deg2rad
+          plumes(1)%horizontal_angle = 90
        end if
        ksigplm = levels(step)
-       if (step == size(levels)) then
-          call run_case([real(pi*0.1_dp**2*sqrt(1.04_dp),sp),qplmdis(2)])
-       else
-          call run_case
-       end if
+       call run_case
        truth(:,:,1,step) = flxplm(1:m,1:kbm1)
        truth(:,:,2,step) = tplm(1:m,1:kbm1)
        truth(:,:,3,step) = splm(1:m,1:kbm1)
@@ -650,7 +668,8 @@ contains
     if (any(truth(:,1,1,3) <= 0)) error stop 'test plume did not span the chain'
     plume_model = 'MTT'
     plumes(1)%height = -1
-    plumes(1)%velocity = 0
+    plumes(1)%vertical_angle = 90
+    plumes(1)%horizontal_angle = 0
     deallocate(u,v,ntve,nbve,z,vx,vy,lon,lat)
     deallocate(t1,s1,rho1,art1,grav_n,d,zz,dzz,nbsn,ntsn,flxplm,tplm,splm)
     deallocate(inodeplm,ksigplm,qplmdis,splmdis,tplmdis)
@@ -710,7 +729,8 @@ contains
        if (step >= size(levels)-1) plume_model = 'lagrangian'
        if (step == size(levels)) then
           plumes(1)%height = 3.5_sp
-          plumes(1)%velocity = [1._sp,0._sp,0.2_sp]
+          plumes(1)%vertical_angle = atan(0.2_dp)/deg2rad
+          plumes(1)%horizontal_angle = 90
        end if
        if (msr) ksigplm = levels(step)
        call update_plumes_calculated
@@ -776,11 +796,9 @@ contains
   end subroutine chain_grid
 # endif
 
-  subroutine run_case(physical_q)
-    real(sp), optional, intent(in) :: physical_q(:)
+  subroutine run_case
     real(sp) :: input_q(numplm_gl)
     input_q = qplmdis(1:numplm_gl)
-    if (present(physical_q)) input_q = physical_q(1:numplm_gl)
     call update_plumes_calculated
     if (.not.all(ieee_is_finite(flxplm))) error stop 'non-finite flow'
     if (.not.all(ieee_is_finite(splm))) error stop 'non-finite salinity'

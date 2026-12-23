@@ -8,6 +8,7 @@ program plume_replay
   implicit none
   integer :: j, k, max_neighbours, version, ports
   real(sp), allocatable :: pressure(:)
+  real(dp) :: old_vector(3)
   character(len=32) :: arg
 # if defined (SPHERICAL)
   character(*), parameter :: grid_kind='spherical'
@@ -29,19 +30,27 @@ program plume_replay
   numplm_gl=1
   numplm=1
   read(*,*) version,arg,m,kbm1,max_neighbours,plume_model,sea_water_density_function
-  if (version/=1 .or. arg/=grid_kind) error stop 'Incompatible replay format or grid'
+  if ((version/=1 .and. version/=2) .or. arg/=grid_kind) error stop 'Incompatible replay format or grid'
   if (m<1 .or. kbm1<1 .or. max_neighbours<0) error stop 'Invalid replay dimensions'
   mgl=m
   mt=m
   kb=kbm1+1
   nt=m
   allocate(plumes(1),inodeplm(1),ksigplm(1),qplmdis(1),splmdis(1),tplmdis(1))
-  read(*,*) inodeplm,ksigplm,plumes(1)%radius,plumes(1)%height,plumes(1)%velocity
+  if (version==2) then
+     read(*,*) inodeplm,ksigplm,plumes(1)%radius,plumes(1)%height, &
+          plumes(1)%vertical_angle,plumes(1)%horizontal_angle
+  else
+     ! Protocol 1 had no direction fields. Accept only ordinary sigma releases.
+     read(*,*) inodeplm,ksigplm,plumes(1)%radius,plumes(1)%height,old_vector
+     if (plumes(1)%height>0 .or. any(old_vector/=0)) error stop 'Use replay v2 with Q, elevation and bearing'
+     plumes(1)%height=-1
+  end if
   read(*,*) qplmdis,tplmdis,splmdis,lagrangian_max_sd
   read(*,*) ports,plume_diffusor_up,plume_diffusor_down,plume_diffusor_distance,plume_diffusor_radius
   plume_diffusor_on=ports/=0
   plumes(1)%name='replay'
-  if (plumes(1)%height>0) call check_pipe_source(plumes(1))
+  call check_pipe_source(plumes(1))
   allocate(s1(0:m,kb),t1(0:m,kb),rho1(0:m,kb),grav_n(0:m),art1(0:m),d(0:m))
   allocate(zz(0:m,kb),z(0:m,kb),dzz(0:m,kb),pressure(m))
   allocate(vx(0:m),vy(0:m),nbsn(m,max(1,max_neighbours)),ntsn(0:m))

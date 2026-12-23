@@ -1964,8 +1964,10 @@ CONTAINS
           WRITE(IPT,*) "Plume Location    = ",PLUMES(i)%LOCATION
 # if defined (PLUME_CALCULATED)
           IF (.NOT.PLUME_DIFFUSOR_ON) WRITE(IPT,*) "Pipe radius (m) = ",PLUMES(I)%RADIUS
+          IF (PLUME_MODEL == 'lagrangian') WRITE(IPT,*) "Elevation and bearing (deg) = ", &
+               PLUMES(I)%VERTICAL_ANGLE,PLUMES(I)%HORIZONTAL_ANGLE
           IF (PLUMES(I)%HEIGHT > 0) THEN
-             WRITE(IPT,*) "Plume f (m), u v w (m/s) = ",PLUMES(I)%HEIGHT,PLUMES(I)%VELOCITY
+             WRITE(IPT,*) "Pipe height above bed (m) = ",PLUMES(I)%HEIGHT
              CYCLE
           END IF
 # endif
@@ -2000,9 +2002,8 @@ CONTAINS
 
        ! A prescribed pipe height replaces the sigma layer.
 # if defined (PLUME_CALCULATED)
-          IF (PLUMES(I)%HEIGHT /= -1._SP .OR. ANY(PLUMES(I)%VELOCITY /= 0)) THEN
-             CALL CHECK_PIPE_SOURCE(PLUMES(I))
-          ELSE
+          CALL CHECK_PIPE_SOURCE(PLUMES(I))
+          IF (PLUMES(I)%HEIGHT == -1._SP) THEN
 # endif
           IF(PLUMES(i)%SIGLAYER > KBM1 .or. PLUMES(i)%SIGLAYER < 1)THEN
              write(chr,'(I7)') PLUMES(i)%SIGLAYER

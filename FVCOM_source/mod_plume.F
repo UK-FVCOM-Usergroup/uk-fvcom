@@ -252,13 +252,30 @@ MODULE MOD_PLUME
   SUBROUTINE CHECK_PIPE_SOURCE(PIPE)
     USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_FINITE
     TYPE(PLUMETYPE), INTENT(IN) :: PIPE
-    IF (PLUME_MODEL /= 'lagrangian' .OR. PLUME_DIFFUSOR_ON) &
-         CALL FATAL_ERROR("Pipe velocities require lagrangian with diffusor off",PIPE%NAME)
-    IF (.NOT.IEEE_IS_FINITE(PIPE%HEIGHT) .OR. PIPE%HEIGHT <= ZERO) &
-         CALL FATAL_ERROR("Set positive PLUME_F in metres above the bed",PIPE%NAME)
-    IF (.NOT.ALL(IEEE_IS_FINITE(PIPE%VELOCITY)) .OR. ALL(PIPE%VELOCITY == ZERO)) &
-         CALL FATAL_ERROR("Set a finite nonzero PLUME_U, PLUME_V, PLUME_W vector",PIPE%NAME)
+    IF (.NOT.IEEE_IS_FINITE(PIPE%HEIGHT)) CALL FATAL_ERROR("Non-finite PLUME_F",PIPE%NAME)
+    IF (PIPE%HEIGHT /= -1._SP .AND. PIPE%HEIGHT <= ZERO) &
+         CALL FATAL_ERROR("Set positive PLUME_F or omit it for a sigma layer",PIPE%NAME)
+    IF (.NOT.IEEE_IS_FINITE(PIPE%VERTICAL_ANGLE) .OR. .NOT.IEEE_IS_FINITE(PIPE%HORIZONTAL_ANGLE)) &
+         CALL FATAL_ERROR("Non-finite plume angle",PIPE%NAME)
+    IF (ABS(PIPE%VERTICAL_ANGLE) > 90._DP) &
+         CALL FATAL_ERROR("PLUME_VERTICAL_ANGLE must be in [-90,90] degrees",PIPE%NAME)
+    IF (PIPE%HORIZONTAL_ANGLE < 0._DP .OR. PIPE%HORIZONTAL_ANGLE > 360._DP) &
+         CALL FATAL_ERROR("PLUME_HORIZONTAL_ANGLE must be in [0,360] degrees",PIPE%NAME)
+    IF (PLUME_MODEL /= 'lagrangian' .OR. PLUME_DIFFUSOR_ON) THEN
+       IF (PIPE%HEIGHT /= -1._SP .OR. PIPE%VERTICAL_ANGLE /= 90._DP .OR. PIPE%HORIZONTAL_ANGLE /= 0._DP) &
+            CALL FATAL_ERROR("Pipe height and direction require lagrangian with diffusor off",PIPE%NAME)
+    END IF
   END SUBROUTINE CHECK_PIPE_SOURCE
+
+  ! Unit vector in model x,y,z. Elevation above horizontal, bearing clockwise
+  ! from +y (grid north). Keep axes exact for vertical and cardinal jets.
+  PURE FUNCTION PIPE_DIRECTION(ELEVATION,BEARING) RESULT(DIR)
+    REAL(DP), INTENT(IN) :: ELEVATION, BEARING
+    REAL(DP) :: DIR(3), HORIZONTAL
+    HORIZONTAL = COS(ELEVATION*DEG2RAD)
+    DIR = [HORIZONTAL*SIN(BEARING*DEG2RAD), HORIZONTAL*COS(BEARING*DEG2RAD), SIN(ELEVATION*DEG2RAD)]
+    WHERE (ABS(DIR) < 4*EPSILON(1._DP)) DIR = 0._DP
+  END FUNCTION PIPE_DIRECTION
 
   ! Lagrangian water plume under the Boussinesq approximation. Positive z is up.
   ! Divide element volume and momentum by the fixed h/speed time scale.
@@ -520,10 +537,6 @@ MODULE MOD_PLUME
        DO II = 1,NUMPLM_GL
           SOURCE(:,II) = [INODEPLM(II),KSIGPLM(II)]
           FORCING(1:3,II) = [QPLMDIS(II),TPLMDIS(II),SPLMDIS(II)]
-          ! For a fixed velocity the file controls on/off only. Use the
-          ! same physical flow for the trajectory and all source loads.
-          IF (LAGRANGIAN .AND. PLUMES(II)%HEIGHT > 0 .AND. QPLMDIS(II) > ZERO) &
-               FORCING(1,II) = REAL(PI*REAL(PLUMES(II)%RADIUS,DP)**2*NORM2(REAL(PLUMES(II)%VELOCITY,DP)),SP)
 # if defined (FABM)
           IF (FABM_MODEL) FORCING(4:,II) = FABMPLMDIS(II,1:NFAB)
 # endif
@@ -675,8 +688,10 @@ MODULE MOD_PLUME
       P%Q = FORCING(1,ID)
       P%TEMP = FORCING(2,ID)
       P%SALT = FORCING(3,ID)
+      ! The same instantaneous Q drives speed, entrainment and scalar loads.
+      P%VEL = (P%Q/(P%JETS*PI*RADIUS**2))* &
+           PIPE_DIRECTION(PLUMES(ID)%VERTICAL_ANGLE,PLUMES(ID)%HORIZONTAL_ANGLE)
       IF (PLUMES(ID)%HEIGHT > 0) THEN
-         P%VEL = PLUMES(ID)%VELOCITY
          ! Recompute depth only at the source for each hydrodynamic update.
          NODE = OWNED_PLUME_NODE(GID)
          IF (NODE > 0) THEN
@@ -684,8 +699,6 @@ MODULE MOD_PLUME
                  CALL FATAL_ERROR("PLUME_F must be below the current water surface",PLUMES(ID)%NAME)
             P%DEPTH = REAL(D(NODE),DP)-PLUMES(ID)%HEIGHT
          END IF
-      ELSE
-         P%VEL(3) = P%Q/(P%JETS*PI*RADIUS**2)
       END IF
       DO
          PREVIOUS = REAL(P%Q,SP)
