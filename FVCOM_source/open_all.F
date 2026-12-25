@@ -104,10 +104,10 @@ SUBROUTINE OPEN_ALL
 
      CALL CHECK_IO_DIRS
 
-        ! MAKE SURE THE RUN FILE DOES NOT REQUEST A START FILE
-        
-
-     IF (STARTUP_TS_TYPE .eq. STARTUP_TYPE_OBSERVED) THEN
+     ! A type-4 SSH initial condition also needs the startup time record
+     ! when all other initial fields are constant or default.
+     IF ((NESTING_ON .AND. TRIM(NESTING_TYPE)=='4') .OR. &
+          & STARTUP_TS_TYPE .eq. STARTUP_TYPE_OBSERVED) THEN
         CALL OPEN_STARTUP_FILE
 
      ELSE IF (STARTUP_TS_TYPE .eq. STARTUP_TYPE_SETVALUES) THEN

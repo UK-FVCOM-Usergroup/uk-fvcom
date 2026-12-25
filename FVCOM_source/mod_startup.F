@@ -87,6 +87,11 @@ MODULE MOD_STARTUP
 CONTAINS
 !==============================================================================!
   SUBROUTINE STARTUP
+    USE MOD_NESTING, ONLY: NESTING_ON, NESTING_TYPE
+# if defined (MULTIPROCESSOR)
+    USE MOD_NESTING, ONLY: NEST4_MAX_DP
+# endif
+    USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_FINITE
 # if defined(SEDIMENT) 
 
 # if defined(ORIG_SED)
@@ -97,7 +102,10 @@ CONTAINS
 
 # endif
     IMPLICIT NONE
+    LOGICAL :: BAD_SSH, TYPE4_ACTIVE
 
+    TYPE4_ACTIVE=NESTING_ON .AND. TRIM(NESTING_TYPE)=='4'
+    BAD_SSH=.FALSE.
     IF(DBG_SET(DBG_SBR)) write(ipt,*) "Start: Startup"
 
     IF(DBG_SET(DBG_LOG)) THEN
@@ -236,6 +244,7 @@ CONTAINS
     CASE(STARTUP_TYPE_COLDSTART)
 ! =================================================
 
+       IF(TYPE4_ACTIVE) CALL READ_INITIAL_ZETA(BAD_SSH)
        CALL SET_WATER_DEPTH
        IF(WETTING_DRYING_ON) CALL SET_WD_DATA
 # if defined (ICESHELF)
@@ -248,6 +257,21 @@ CONTAINS
        CALL FATAL_ERROR("STARTUP: UNKNOWN STARTUP TYPE: "//TRIM(STARTUP_TYPE))
     END SELECT
 
+    IF(TYPE4_ACTIVE) THEN
+       ! Report bad nodes on the master even if only a remote rank owns them.
+       BAD_SSH=BAD_SSH .OR. ANY(.NOT.IEEE_IS_FINITE(D(1:M))) .OR. ANY(.NOT.IEEE_IS_FINITE(DT(1:M)))
+       IF(.NOT.BAD_SSH) BAD_SSH=ANY(D(1:M)<=MIN_DEPTH) .OR. ANY(DT(1:M)<=MIN_DEPTH) .OR. &
+            & ANY(EL(1:M)>=NF90_FILL_FLOAT) .OR. ANY(ET(1:M)>=NF90_FILL_FLOAT)
+# if defined (MULTIPROCESSOR)
+       BAD_SSH=NEST4_MAX_DP(MERGE(1.0_DP,0.0_DP,BAD_SSH))>0.0_DP
+# endif
+       IF(BAD_SSH) &
+            & CALL FATAL_ERROR('TYPE 4: MISSING OR INVALID INITIAL SEA LEVEL OR DRY NODE')
+       IF(STARTUP_TYPE/=STARTUP_TYPE_COLDSTART) CALL N2E2D(ET,ET1)
+       IF(MSR) WRITE(IPT,*) 'TYPE 4: INITIAL zeta FROM ',TRIM(NC_START%FNAME)
+       ELF=EL
+       ELF1=EL1
+    END IF
 
     if (dbg_set(dbg_log)) write(ipt,*) &
          & "! INITIALIZING VELOCITY FIELDS"
@@ -499,6 +523,55 @@ CONTAINS
 !  END SUBROUTINE STARTUP_ASSIM
 !!==============================================================================!
 !# endif
+
+  ! Cold start: zeta is already interpolated onto all child nodes. Use the
+  ! same start record and FVCOM halo distribution as for the other fields.
+  ! Hotstarts and crash restarts keep their independent zeta and et records.
+  SUBROUTINE READ_INITIAL_ZETA(BAD_SSH)
+    IMPLICIT NONE
+    LOGICAL, INTENT(OUT) :: BAD_SSH
+    TYPE(NCVAR), POINTER :: VAR
+    TYPE(NCATT), POINTER :: ATT
+    REAL(DP), ALLOCATABLE, TARGET :: ZETA_DP(:)
+    LOGICAL :: FOUND
+    INTEGER :: I
+    CHARACTER(13), PARAMETER :: MISSING(2)=[CHARACTER(13) :: '_FillValue','missing_value']
+
+    IF(.NOT.ASSOCIATED(NC_START)) CALL FATAL_ERROR('TYPE 4: STARTUP_FILE REQUIRED FOR INITIAL ZETA')
+    VAR=>FIND_VAR(NC_START,'zeta',FOUND)
+    IF(.NOT.FOUND) CALL FATAL_ERROR('TYPE 4: MISSING zeta IN STARTUP_FILE')
+    IF(COUNT_DIM_LIST(VAR)/=2) CALL FATAL_ERROR('TYPE 4: EXPECTED zeta(time,node)')
+    IF(VAR%DIMS%NEXT%DIM%DIMNAME/='node' .OR. VAR%DIMS%NEXT%DIM%DIM/=MGL .OR. &
+         & .NOT.VAR%DIMS%NEXT%NEXT%DIM%UNLIMITED) &
+         & CALL FATAL_ERROR('TYPE 4: zeta(time,node) MUST COVER THE FULL CHILD GRID')
+    SELECT CASE(VAR%XTYPE)
+    CASE(NF90_FLOAT)
+       CALL NC_CONNECT_AVAR(VAR,EL)
+       CALL NC_READ_VAR(VAR,NC_START%FTIME%PREV_STKCNT)
+    CASE(NF90_DOUBLE)
+       ! NC_READ_VAR always requires double storage for double input.
+       ALLOCATE(ZETA_DP(0:MT))
+       CALL NC_CONNECT_AVAR(VAR,ZETA_DP)
+       CALL NC_READ_VAR(VAR,NC_START%FTIME%PREV_STKCNT)
+       EL(1:MT)=REAL(ZETA_DP(1:MT),SP)
+       NULLIFY(VAR%VEC_DBL)
+    CASE DEFAULT
+       CALL FATAL_ERROR('TYPE 4: EXPECTED FLOAT OR DOUBLE STARTUP zeta IN METRES')
+    END SELECT
+    BAD_SSH=.FALSE.
+    DO I=1,SIZE(MISSING)
+       ATT=>FIND_ATT(VAR,TRIM(MISSING(I)),FOUND)
+       IF(.NOT.FOUND) CYCLE
+       IF(ATT%LEN<1) CYCLE
+       IF(ALLOCATED(ATT%FLT)) BAD_SSH=ANY(EL(1:M)==REAL(ATT%FLT(1),SP))
+       IF(ALLOCATED(ATT%DBL)) BAD_SSH=ANY(EL(1:M)==REAL(ATT%DBL(1),SP))
+       IF(ALLOCATED(ATT%INT)) BAD_SSH=ANY(EL(1:M)==REAL(ATT%INT(1),SP))
+       IF(BAD_SSH) EXIT
+    END DO
+    ET=EL
+    CALL N2E2D(EL,EL1)
+    ET1=EL1
+  END SUBROUTINE READ_INITIAL_ZETA
 
   SUBROUTINE READ_SSH
 #   if defined (SEDIMENT)

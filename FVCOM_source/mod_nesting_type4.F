@@ -8,7 +8,7 @@ MODULE MOD_NESTING_TYPE4
   PUBLIC :: NEST4_RELAX_WEIGHT, NEST4_RELAX_SHEAR, NEST4_PROJECT_TRANSPORT, &
        & NEST4_TRANSPORT_TARGET, NEST4_EDGE_NORMAL, NEST4_CHARACTERISTIC_PAIR, &
        & NEST4_MATCH_EDGE_NORMALS, NEST4_FLATHER_NORMAL, NEST4_RAMP_WEIGHT, &
-       & NEST4_SPATIAL_PROFILE
+       & NEST4_SPATIAL_PROFILE, NEST4_ZETA_TARGET
 
 CONTAINS
 
@@ -107,6 +107,18 @@ CONTAINS
        W=REAL(0.5_DP*(1.0_DP-COS(ACOS(-1.0_DP)*FRACTION)),SP)
     END IF
   END FUNCTION NEST4_RAMP_WEIGHT
+
+  ! The reference is fixed throughout spin-up. Keep the endpoints exact.
+  ELEMENTAL REAL(SP) FUNCTION NEST4_ZETA_TARGET(INITIAL,PARENT,R) RESULT(ETA)
+    REAL(SP), INTENT(IN) :: INITIAL,PARENT,R
+    IF(R<=0.0_SP) THEN
+       ETA=INITIAL
+    ELSEIF(R>=1.0_SP) THEN
+       ETA=PARENT
+    ELSE
+       ETA=INITIAL+R*(PARENT-INITIAL)
+    END IF
+  END FUNCTION NEST4_ZETA_TARGET
 
   PURE SUBROUTINE NEST4_SPATIAL_PROFILE(NEIGHBORS, AT_OBC, AT_INTERIOR, ALPHA)
     INTEGER, INTENT(IN) :: NEIGHBORS(:,:)
@@ -224,8 +236,8 @@ CONTAINS
   SUBROUTINE NEST4_PROJECT_TRANSPORT(M,MT,NT,NCV,TRI,ENDS,DX,DY, &
        & AREA, BTYPE, MOBILITY, DELTA_ETA, QX_SOFT,QY_SOFT,DT, &
        & DQX,DQY,INFO,ITER,RELRES,EXCHANGE_NODE,EXCHANGE_CELL,GLOBAL_SUM, &
-       & TANX,TANY)
-    INTEGER, INTENT(IN) :: M,MT,NT,NCV
+       & GLOBAL_SUM_PAIR,N_OWNED,TANX,TANY)
+    INTEGER, INTENT(IN) :: M,MT,NT,NCV,N_OWNED
     INTEGER, INTENT(IN) :: TRI(:),ENDS(:,:),BTYPE(0:MT)
     REAL(SP), INTENT(IN) :: DX(:),DY(:),AREA(0:MT),MOBILITY(0:NT)
     REAL(SP), INTENT(IN) :: DELTA_ETA(0:MT), QX_SOFT(0:NT),QY_SOFT(0:NT),DT
@@ -237,9 +249,13 @@ CONTAINS
          IMPORT SP
          REAL(SP), ALLOCATABLE, INTENT(INOUT) :: F(:)
        END SUBROUTINE
-       SUBROUTINE EXCHANGE_CELL(F)
+       SUBROUTINE EXCHANGE_CELL(FX,FY)
          IMPORT SP
-         REAL(SP), ALLOCATABLE, INTENT(INOUT) :: F(:)
+         REAL(SP), ALLOCATABLE, INTENT(INOUT) :: FX(:),FY(:)
+       END SUBROUTINE
+       SUBROUTINE GLOBAL_SUM_PAIR(VALUES)
+         IMPORT DP
+         REAL(DP), INTENT(INOUT) :: VALUES(2)
        END SUBROUTINE
        FUNCTION GLOBAL_SUM(X) RESULT(Y)
          IMPORT DP
@@ -252,7 +268,9 @@ CONTAINS
     REAL(SP), ALLOCATABLE :: TX(:),TY(:)
     LOGICAL :: HAS_TAN
     REAL(DP) :: RHSNORM2,RHO,RHO_NEW,PDOT,STEP,BETA,NORM2
-    INTEGER :: E,IA,IB,C,I,UNREACHABLE
+    REAL(DP) :: DOTS(2)
+    INTEGER, ALLOCATABLE :: EDGES(:)
+    INTEGER :: E,IA,IB,C,I,UNREACHABLE,NEDGES
     LOGICAL :: NONFINITE
     INTEGER, PARAMETER :: MAXITER = 350
     REAL(DP), PARAMETER :: TOL = 5.0E-6_DP
@@ -261,14 +279,12 @@ CONTAINS
     DQX = 0.0_SP; DQY = 0.0_SP
     ! INFO=6 rejects nonfinite data. Make this decision collectively before
     ! any rank can leave the solver; a local early return could deadlock MPI.
+    ! NEST4_INIT_GEOMETRY validates the fixed AREA, DX, DY and mobility
+    ! weights once. Only the targets and time step can change here.
     NONFINITE = .NOT. IEEE_IS_FINITE(DT) .OR. &
-         & .NOT. ALL(IEEE_IS_FINITE(AREA(1:M))) .OR. &
          & .NOT. ALL(IEEE_IS_FINITE(DELTA_ETA(1:M))) .OR. &
          & .NOT. ALL(IEEE_IS_FINITE(QX_SOFT)) .OR. &
-         & .NOT. ALL(IEEE_IS_FINITE(QY_SOFT)) .OR. &
-         & .NOT. ALL(IEEE_IS_FINITE(MOBILITY)) .OR. &
-         & .NOT. ALL(IEEE_IS_FINITE(DX(1:NCV))) .OR. &
-         & .NOT. ALL(IEEE_IS_FINITE(DY(1:NCV)))
+         & .NOT. ALL(IEEE_IS_FINITE(QY_SOFT))
     IF(GLOBAL_SUM(REAL(MERGE(1,0,NONFINITE),DP))>0.0_DP) THEN
        INFO=6; RETURN
     END IF
@@ -283,6 +299,18 @@ CONTAINS
     IF(HAS_TAN) THEN
        TX=TANX; TY=TANY
     END IF
+    ! Preserve the original half-edge order. Only skip owned cells whose
+    ! prescribed transport and mobility are both zero. A halo may receive a
+    ! nonzero correction from its owner even when the local inputs are zero.
+    ALLOCATE(EDGES(NCV))
+    NEDGES=0
+    DO E=1,NCV
+       C=TRI(E)
+       IF(C<=N_OWNED .AND. MOBILITY(C)==0.0_SP .AND. &
+            & QX_SOFT(C)==0.0_SP .AND. QY_SOFT(C)==0.0_SP) CYCLE
+       NEDGES=NEDGES+1
+       EDGES(NEDGES)=E
+    END DO
     CALL APPLY_B(QX_SOFT,QY_SOFT,DIV)
     RHS=0.0_SP; DIAG=0.0_SP
     DO I=1,M
@@ -342,17 +370,21 @@ CONTAINS
           PHI(I)=PHI(I)+REAL(STEP,SP)*DIR(I)
           RES(I)=RES(I)-REAL(STEP,SP)*AP(I)
        END DO
-       NORM2=GLOBAL_SUM(SUM(REAL(RES(1:M),DP)**2))
+       ! Both dot products depend on the updated residual. Reduce the pair
+       ! together, but still test convergence before requiring positive rho.
+       DO I=1,M
+          IF(BTYPE(I) /= 2 .AND. DIAG(I)>0.0_SP) Z(I)=RES(I)/DIAG(I)
+       END DO
+       DOTS(1)=SUM(REAL(RES(1:M),DP)**2)
+       DOTS(2)=SUM(REAL(RES(1:M),DP)*REAL(Z(1:M),DP))
+       CALL GLOBAL_SUM_PAIR(DOTS)
+       NORM2=DOTS(1)
        IF(.NOT. IEEE_IS_FINITE(NORM2)) THEN
           INFO=6; RETURN
        END IF
        RELRES=REAL(SQRT(NORM2/RHSNORM2),SP)
        IF(RELRES <= TOL) EXIT
-       Z=0.0_SP
-       DO I=1,M
-          IF(BTYPE(I) /= 2 .AND. DIAG(I)>0.0_SP) Z(I)=RES(I)/DIAG(I)
-       END DO
-       RHO_NEW=GLOBAL_SUM(SUM(REAL(RES(1:M),DP)*REAL(Z(1:M),DP)))
+       RHO_NEW=DOTS(2)
        IF(.NOT. IEEE_IS_FINITE(RHO_NEW) .OR. RHO_NEW<=0.0_DP) THEN
           INFO=2; EXIT
        END IF
@@ -375,8 +407,7 @@ CONTAINS
        AX=QX_SOFT+MOBILITY*AX
        AY=QY_SOFT+MOBILITY*AY
     END IF
-    CALL EXCHANGE_CELL(AX)
-    CALL EXCHANGE_CELL(AY)
+    CALL EXCHANGE_CELL(AX,AY)
     DQX=AX
     DQY=AY
     NONFINITE = .NOT. ALL(IEEE_IS_FINITE(DQX)) .OR. .NOT. ALL(IEEE_IS_FINITE(DQY))
@@ -413,9 +444,10 @@ CONTAINS
       REAL(SP), INTENT(IN) :: QX(0:NT),QY(0:NT)
       REAL(SP), INTENT(OUT) :: OUT(0:MT)
       REAL(SP) :: FLUX
-      INTEGER :: J,A,B,K
+      INTEGER :: J,A,B,K,L
       OUT=0.0_SP
-      DO J=1,NCV
+      DO L=1,NEDGES
+         J=EDGES(L)
          K=TRI(J); A=ENDS(J,1); B=ENDS(J,2)
          FLUX=-QX(K)*DY(J)+QY(K)*DX(J)
          OUT(A)=OUT(A)-FLUX
@@ -426,10 +458,11 @@ CONTAINS
     SUBROUTINE APPLY_BT(POT,QX,QY)
       REAL(SP), INTENT(IN) :: POT(0:MT)
       REAL(SP), INTENT(OUT) :: QX(0:NT),QY(0:NT)
-      INTEGER :: J,K,A,B
+      INTEGER :: J,K,A,B,L
       REAL(SP) :: DIFF
       QX=0.0_SP; QY=0.0_SP
-      DO J=1,NCV
+      DO L=1,NEDGES
+         J=EDGES(L)
          K=TRI(J); A=ENDS(J,1); B=ENDS(J,2)
          DIFF=POT(B)-POT(A)
          QX(K)=QX(K)-DY(J)*DIFF
@@ -444,8 +477,7 @@ CONTAINS
       CALL APPLY_BT(POT,AX,AY)
       AX=AX*MOBILITY; AY=AY*MOBILITY
       IF(HAS_TAN) CALL TANGENT_ONLY(AX,AY)
-      CALL EXCHANGE_CELL(AX)
-      CALL EXCHANGE_CELL(AY)
+      CALL EXCHANGE_CELL(AX,AY)
       CALL APPLY_B(AX,AY,OUT)
       DO I=1,MT
          IF(BTYPE(I) == 2) OUT(I)=0.0_SP

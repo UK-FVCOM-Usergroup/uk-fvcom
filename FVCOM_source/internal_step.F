@@ -1989,6 +1989,9 @@ SUBROUTINE INTERNAL_STEP
 
 !!$  CALL DUMP_PROBE_DATA 
 
+# if defined (MULTIPROCESSOR)
+  IF(NESTING_ON .AND. TRIM(NESTING_TYPE)=='4') CALL NEST4_FINISH_STEP(IntTime)
+# endif
 
   if(dbg_set(dbg_sbr)) write(ipt,*)&
        & "End: internal_step"

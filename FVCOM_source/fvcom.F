@@ -2498,6 +2498,9 @@ IF (ENKF_memberCONTR ==1 ) THEN
 #  endif
 
   
+# if defined (MULTIPROCESSOR)
+  CALL NEST4_FREE_ZONE
+# endif
   if(DBG_SET(dbg_log)) write(IPT,*)"TADA!"
   CALL PSHUTDOWN
 
