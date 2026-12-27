@@ -947,12 +947,6 @@ CONTAINS
     CALL NC_READ_VAR(VAR,STKCNT)
 
 
-    ! LOAD MEAN INITIAL TEMPERATURE
-    VAR => FIND_VAR(NC_START,'tmean1',FOUND)
-    IF(.not. FOUND) CALL FATAL_ERROR("COULD NOT FIND VARIABLE 'tmean1'&
-         & IN THE HOTSTART FILE OBJECT")
-    CALL NC_CONNECT_AVAR(VAR, tmean1)
-    CALL NC_READ_VAR(VAR)
 
     ! LOAD SALINITY
     VAR => FIND_VAR(NC_START,'salinity',FOUND)
@@ -961,14 +955,13 @@ CONTAINS
     CALL NC_CONNECT_AVAR(VAR, S1)
     CALL NC_READ_VAR(VAR,STKCNT)
 
-    ! LOAD MEAN INITIAL SALINITY
-    VAR => FIND_VAR(NC_START,'smean1',FOUND)
-    IF(.not. FOUND) CALL FATAL_ERROR("COULD NOT FIND VARIABLE 'smean1'&
-         & IN THE HOTSTART FILE OBJECT")
-    CALL NC_CONNECT_AVAR(VAR, smean1)
-    CALL NC_READ_VAR(VAR)
 
-    ! Density is derived state: ignore rho1/rmean1 stored in the restart.
+    ! Reference fields are taken from the loaded state. tmean1, smean1,
+    ! rho1 and rmean1 stored in the restart are ignored.
+    TMEAN1=T1
+    SMEAN1=S1
+    IF(SERIAL .OR. MYID==1) WRITE(IPT,*) &
+      'READ_TS: tmean1/smean1 set from restart temp/salinity'
     CALL REBUILD_TS_DENSITY
 
 !J. GE
