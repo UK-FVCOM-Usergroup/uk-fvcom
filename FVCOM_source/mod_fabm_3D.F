@@ -1369,6 +1369,9 @@ END SUBROUTINE FABM_MIXING
   USE ALL_VARS
   USE LIMS
   USE BCS
+# if defined (MPDATA) && defined (PLUME_CALCULATED)
+  USE MOD_FORCE, ONLY: PLUME_FORCING
+# endif
   USE MOD_OBCS
   USE MOD_PAR
   USE MOD_WD
@@ -1421,7 +1424,11 @@ END SUBROUTINE FABM_MIXING
   REAL(SP), DIMENSION(0:MT,KB)     :: BETAOUT !! temporary beta coefficient in corrected part
   REAL(SP), DIMENSION(0:MT,KB)     :: FABM_FRESH    !! for source term which also bring mass volume
 !lwang for MPDATA 0316
-  REAL(SP), DIMENSION(0:MT,KB)     :: OFFS    !! Offset to WQM field to avoid values less than zero.
+  REAL(SP) :: OFFS(size(model%interior_state_variables))
+#  if defined (PLUME_CALCULATED)
+  LOGICAL :: HAVE_PLUME
+  REAL(SP) :: PLUME_DELTA
+#  endif
 !lwang
   INTEGER ITERA, NTERA
 #  endif
@@ -1467,6 +1474,24 @@ END SUBROUTINE FABM_MIXING
 !lwang for MPDATA 0316
 # if defined (MPDATA)
   OFFS = 5.0_SP
+#   if defined (PLUME_CALCULATED)
+  HAVE_PLUME = NUMPLM_GL > 0 .AND. ALLOCATED(FABMPLM)
+  ! Adding 5 then subtracting it erases dilute tracers in single
+  ! precision. Use the same offset on all ranks, including during
+  ! pauses in discharge. Keep the legacy shift for signed variables
+  ! and variables absent from all plume forcing files.
+  IF (HAVE_PLUME) THEN
+     DO IFABM=1,SIZE(OFFS)
+        IF (model%interior_state_variables(IFABM)%minimum < 0.0_SP) CYCLE
+        DO I=1,SIZE(PLUME_FORCING)
+           IF (ASSOCIATED(PLUME_FORCING(I)%FABM_N(IFABM)%P)) THEN
+              OFFS(IFABM) = 0.0_SP
+              EXIT
+           END IF
+        END DO
+     END DO
+  END IF
+#   endif
 # endif
 !lwang
   !
@@ -1501,7 +1526,7 @@ END SUBROUTINE FABM_MIXING
 !lwang for MPDATA 0316
 #  if defined (MPDATA)
    ! Adding offset to avoid less-than-zero problems
-     FABM_ALL(:,:,IFABM) = FABM_ALL(:,:,IFABM)+OFFS(:,:)
+     IF (OFFS(IFABM) /= 0.0_SP) FABM_ALL(:,:,IFABM) = FABM_ALL(:,:,IFABM)+OFFS(IFABM)
 #  endif
 !lwang
   DO K=1,KBM1
@@ -1750,7 +1775,7 @@ END SUBROUTINE FABM_MIXING
             IF(NUMQBC > 0) THEN
                DO J=1,NUMQBC
                   JJ=INODEQ(J)
-                  STPOINT=FABMDIS(J,IFABM)+OFFS(1,1)
+                  STPOINT=FABMDIS(J,IFABM)+OFFS(IFABM)
                   DO K=1,KBM1
                      FABM_FRESH(JJ,K)=FABMDIS(J,IFABM) ! Not sure this is correct
                      XFLUX(JJ,K,IFABM)=XFLUX(JJ,K,IFABM) - QDIS(J)*VQDIST(J,K)*STPOINT
@@ -1762,7 +1787,7 @@ END SUBROUTINE FABM_MIXING
                DO J=1,NUMQBC
                   J1=N_ICELLQ(J,1)
                   J2=N_ICELLQ(J,2)
-                  STPOINT=FABMDIS(J,IFABM)+OFFS(1,1)!!ASK LIU SHOULD THIS BE STPOINT1(J1)/STPOINT2(J2)
+                  STPOINT=FABMDIS(J,IFABM)+OFFS(IFABM)!!ASK LIU SHOULD THIS BE STPOINT1(J1)/STPOINT2(J2)
                   DO K=1,KBM1
                      FABM_FRESH(J1,K)=FABMDIS(J,IFABM)
                      FABM_FRESH(J2,K)=FABMDIS(J,IFABM)
@@ -1841,6 +1866,12 @@ END SUBROUTINE FABM_MIXING
               WQMMIN = MIN(WQMMIN,FABM_ALL(I,K+1,IFABM),FABM_ALL(I,K-1,IFABM),FABM_ALL(I,K,IFABM),FABM_FRESH(I,K))
            END IF
 
+#    if defined (PLUME_CALCULATED)
+           ! Continuity already includes signed FLXPLM. Carry the local
+           ! (shifted) concentration with that volume through the predictor.
+           ! This is after NODE_MATCH: the source is already assembled.
+           IF (HAVE_PLUME) XFLUX(I,K,IFABM) = XFLUX(I,K,IFABM) - FLXPLM(I,K)*FABM_ALL(I,K,IFABM)
+#    endif
          ! Total (horizontal + vertical) flux to the cell
            ZZZFLUX(I,K) = TEMP*(DTI/DT(I))/DZ(I,K) + XFLUX(I,K,IFABM)/ART1(I)*(DTI/DT(I))/DZ(I,K) 
          ! Updated variable without limiter minus current variable
@@ -1862,6 +1893,21 @@ END SUBROUTINE FABM_MIXING
            WQM_SF(I,K)=FABM_ALL(I,K,IFABM)-MIN(1._SP,BETA(I,K))*XXXX
 
          END IF
+
+#    if defined (PLUME_CALCULATED)
+         ! Add the remaining Q*(Cplume-Ccell) once, outside the transport
+         ! limiter. Together the two terms give Q*(Cplume+offset), even
+         ! when intake and discharge overlap in a node/layer. Pure intake
+         ! removes ambient mass without creating a concentration anomaly.
+         IF (HAVE_PLUME) THEN
+            IF (FLXPLM(I,K) /= 0.0_SP) THEN
+               PLUME_DELTA = FABMPLM(I,K,IFABM) + OFFS(IFABM) - FABM_ALL(I,K,IFABM)
+               WQM_SF(I,K) = WQM_SF(I,K) + FLXPLM(I,K)*PLUME_DELTA*DTI/(ART1(I)*DZ(I,K)*DTFA(I))
+               ! Admit the new source extremum in the corrective passes.
+               IF (WQM_SF(I,K) > WQMMAX .OR. WQM_SF(I,K) < WQMMIN) FABM_FRESH(I,K) = WQM_SF(I,K)
+            END IF
+         END IF
+#    endif
 #    if defined (WET_DRY)
         END IF
 #    endif
@@ -1984,8 +2030,10 @@ END SUBROUTINE FABM_MIXING
   ! End of smolarkiewicz upwind loop
   !--------------------------------------------------------------------------
 !lwang for MPDATA 0316
-  FABM_ALL(:,:,IFABM) = FABM_ALL(:,:,IFABM)-OFFS(:,:)
-  WQM_SF = WQM_SF-OFFS
+  IF (OFFS(IFABM) /= 0.0_SP) THEN
+     FABM_ALL(:,:,IFABM) = FABM_ALL(:,:,IFABM)-OFFS(IFABM)
+     WQM_SF = WQM_SF-OFFS(IFABM)
+  END IF
   ! RJT Should we consider FABM_MEAN here too?
 !lwang
 #  endif 
@@ -2535,6 +2583,12 @@ SUBROUTINE FCT_FABM
      IF(PRECIPITATION_ON) K1 = 2
 !     DO K=1,KBM1
      DO K=K1,KBM1
+#    if defined (MPDATA) && defined (PLUME_CALCULATED)
+        ! As for river sources, old neighbour extrema exclude new loads.
+        IF (ALLOCATED(FABMPLM)) THEN
+           IF (FLXPLM(I,K) /= 0.0_SP) CYCLE
+        END IF
+#    endif
         FMAX = MAXVAL(FABM_ALL(NBSN(I,1:NTSN(I)),K,IFABM))
         FMIN = MINVAL(FABM_ALL(NBSN(I,1:NTSN(I)),K,IFABM))
 
