@@ -44,6 +44,21 @@ MODULE MOD_PLUME
 	
     CHARACTER(LEN=16) :: PLUME_MODEL = 'MTT'
     REAL(SP) :: LAGRANGIAN_MAX_SD = 350._SP
+    ! Lagrangian elements with strong bending: 'none' (unchanged), 'stop' (end
+    ! the plume when radius > radius of curvature R) or 'um3' (scale the
+    ! entrainment by R/diameter when R < diameter)
+    CHARACTER(LEN=8) :: PLUME_OVERLAP = 'none'
+    ! Merging of jets from multiport diffusers: 'sudden' or 'gradual'
+    CHARACTER(LEN=8) :: PLUME_MERGE = 'sudden'
+    ! Compass bearing of the diffuser line (degrees). Unset: across the current.
+    REAL(SP) :: PLUME_DIFFUSOR_BEARING = -999._SP
+    ! Diffuser rows (lagrangian): ports in a row share direction and radius.
+    ! Angles are as for PLUME_VERTICAL_ANGLE and PLUME_HORIZONTAL_ANGLE.
+    INTEGER, PARAMETER :: MAX_PORT_ROWS = 10
+    INTEGER :: PLUME_PORT_COUNT(MAX_PORT_ROWS) = 0
+    REAL(SP) :: PLUME_PORT_VANGLE(MAX_PORT_ROWS) = 90._SP
+    REAL(SP) :: PLUME_PORT_HANGLE(MAX_PORT_ROWS) = 0._SP
+    REAL(SP) :: PLUME_PORT_RADIUS(MAX_PORT_ROWS) = 0._SP
     LOGICAL PLUME_CALCULATE_ON
     LOGICAL PLUME_DIFFUSOR_ON
     INTEGER(SP) :: PLUME_RELEASE_NODEID          ! GLOBAL NODE ID WHERE PLUME IS RELEASED
@@ -57,6 +72,10 @@ MODULE MOD_PLUME
 
     NAMELIST /NML_PLUME_CALCULATED/            &
     & PLUME_MODEL, LAGRANGIAN_MAX_SD, PLUME_CALCULATE_ON,                      &
+    & PLUME_OVERLAP,                           &
+    & PLUME_MERGE, PLUME_DIFFUSOR_BEARING,     &
+    & PLUME_PORT_COUNT, PLUME_PORT_VANGLE,     &
+    & PLUME_PORT_HANGLE, PLUME_PORT_RADIUS,    &
     & PLUME_DIFFUSOR_ON,                       &
     & PLUME_DIFFUSOR_UP,                       &
     & PLUME_DIFFUSOR_DOWN,                     &
@@ -82,7 +101,7 @@ MODULE MOD_PLUME
     END TYPE LAGRANGIAN_STATE
 
     PRIVATE :: LAGRANGIAN_RATE, LAGRANGIAN_NEIGHBOUR, LAGRANGIAN_SEGMENT
-    PRIVATE :: SOURCE_BUOYANCY, ADVANCE_PLUME
+    PRIVATE :: SOURCE_BUOYANCY, ADVANCE_PLUME, CURVATURE, MERGED_SECTION
     CONTAINS
 
 !==============================================================================|
@@ -95,6 +114,13 @@ MODULE MOD_PLUME
       
       PLUME_MODEL = 'MTT'
       LAGRANGIAN_MAX_SD = 350._SP
+      PLUME_OVERLAP = 'none'
+      PLUME_MERGE = 'sudden'
+      PLUME_DIFFUSOR_BEARING = -999._SP
+      PLUME_PORT_COUNT = 0
+      PLUME_PORT_VANGLE = 90._SP
+      PLUME_PORT_HANGLE = 0._SP
+      PLUME_PORT_RADIUS = 0._SP
       PLUME_CALCULATE_ON            =  .FALSE.                
       PLUME_DIFFUSOR_ON             =  .FALSE. 
       PLUME_DIFFUSOR_UP             =  0.0_SP
@@ -151,6 +177,19 @@ MODULE MOD_PLUME
         !"
       end if
       CLOSE(NMLUNIT)
+      IF (PLUME_OVERLAP /= 'none' .AND. PLUME_OVERLAP /= 'stop' .AND. PLUME_OVERLAP /= 'um3') &
+           CALL FATAL_ERROR("PLUME_OVERLAP must be 'none', 'stop' or 'um3'")
+      IF (PLUME_MERGE /= 'sudden' .AND. PLUME_MERGE /= 'gradual') &
+           CALL FATAL_ERROR("PLUME_MERGE must be 'sudden' or 'gradual'")
+
+      IF (ANY(PLUME_PORT_COUNT /= 0)) THEN
+         IF (PLUME_MODEL /= 'lagrangian' .OR. .NOT.PLUME_DIFFUSOR_ON) CALL FATAL_ERROR( &
+              "PLUME_PORT_COUNT requires lagrangian with PLUME_DIFFUSOR_ON")
+         IF (ANY(PLUME_PORT_COUNT < 0) .OR. ANY(PLUME_PORT_COUNT > 0 .AND. &
+              (PLUME_PORT_RADIUS <= 0 .OR. ABS(PLUME_PORT_VANGLE) > 90 .OR. &
+               PLUME_PORT_HANGLE < 0 .OR. PLUME_PORT_HANGLE > 360))) &
+              CALL FATAL_ERROR("Invalid plume port row count, radius or angle")
+      END IF
 
       ! Resolve the legacy default once on each rank. A supplied radius
       ! must be valid even when a legacy value is present.
@@ -280,8 +319,11 @@ MODULE MOD_PLUME
   ! Lagrangian water plume under the Boussinesq approximation. Positive z is up.
   ! Divide element volume and momentum by the fixed h/speed time scale.
   ! q is TOTAL flow, including before identical vertical ports coalesce.
-  REAL(DP) FUNCTION LAGRANGIAN_RATE(P,CURRENT,GP,B,SPEED) RESULT(RATE)
+  REAL(DP) FUNCTION LAGRANGIAN_RATE(P,CURRENT,GP,B,SPEED,A) RESULT(RATE)
     TYPE(LAGRANGIAN_STATE), INTENT(IN) :: P
+    ! Gradual merging: exposed arc, projected width and curvature factors.
+    REAL(DP), OPTIONAL, INTENT(IN) :: A(3)
+    REAL(DP) :: ARC, WIDTH, BEND
     REAL(DP), INTENT(IN) :: CURRENT(2), GP, B, SPEED
     REAL(DP), PARAMETER :: AJ=0.057_DP, AFR=0.544_DP, LIMIT=AFR/0.028_DP
     REAL(DP) :: UA, US, REL, SINE, COSINE, CROSS, FR2, AP, ALPHA, PROJECTED, OLD_COS
@@ -299,21 +341,84 @@ MODULE MOD_PLUME
        END IF
     END IF
     ALPHA = SQRT(2._DP)*(AJ+AP)*2*SPEED/(REL+SPEED)
-    RATE = 2*PI*B*ALPHA*REL
+    ARC = 1
+    WIDTH = 1
+    BEND = 1
+    IF (PRESENT(A)) THEN
+       ARC = A(1)
+       WIDTH = A(2)
+       BEND = A(3)
+    END IF
+    RATE = 2*PI*B*ALPHA*REL*ARC
     IF (UA > 0) THEN
        COSINE = MAX(-1._DP,MIN(1._DP,US/UA))
        CROSS = SQRT(MAX(0._DP,1-COSINE**2))
        IF (CROSS > 1.E-9_DP) THEN
-          PROJECTED = 2*B*CROSS
+          PROJECTED = 2*B*CROSS*WIDTH
           IF (P%DS > 0.001_DP*B) THEN
              OLD_COS = DOT_PRODUCT(P%OLD_DIR,CURRENT)/UA
-             PROJECTED = PROJECTED+PI*B*((B-P%OLD_B)*COSINE+0.5_DP*B*(COSINE-OLD_COS))/P%DS
+             PROJECTED = PROJECTED+PI*B*(ARC*(B-P%OLD_B)*COSINE &
+                     +BEND*0.5_DP*B*(COSINE-OLD_COS))/P%DS
           END IF
           RATE = MAX(RATE,UA*PROJECTED)
        END IF
     END IF
     RATE = RATE*SPEED*P%JETS
   END FUNCTION LAGRANGIAN_RATE
+
+  ! Curvature (1/m) of the centreline from the momentum equation,
+  ! dV/dt = (dQ/dt)/Q*(current-V) + GP*z
+  PURE REAL(DP) FUNCTION CURVATURE(VEL,CURRENT,GP,DILUTION_RATE) RESULT(KAPPA)
+    REAL(DP), INTENT(IN) :: VEL(3), CURRENT(2), GP, DILUTION_RATE
+    REAL(DP) :: ACC(3), SPEED2
+    SPEED2 = SUM(VEL**2)
+    ACC = DILUTION_RATE*([CURRENT(1),CURRENT(2),0._DP]-VEL)
+    ACC(3) = ACC(3)+GP
+    ACC = ACC-DOT_PRODUCT(ACC,VEL)/SPEED2*VEL
+    KAPPA = SQRT(SUM(ACC**2))/SPEED2
+  END FUNCTION CURVATURE
+
+  ! Mean cross-section of a row of JETS jets, cut midway between neighbours
+  ! (distance HALF). The two end jets are cut on one side only; all share the
+  ! radius R. R keeps the mean area of free jets with radius B0, and
+  ! phi = acos(HALF/R). A: exposed arc, projected width and curvature factor,
+  ! each relative to a free jet of radius R.
+  PURE SUBROUTINE MERGED_SECTION(B0,HALF,JETS,R,A)
+    REAL(DP), INTENT(IN) :: B0, HALF, JETS
+    REAL(DP), INTENT(OUT) :: R, A(3)
+    REAL(DP) :: LOW, HIGH, PHI, CUT
+    INTEGER :: I
+    R = B0
+    A = 1
+    IF (B0 <= HALF) RETURN
+    LOW = B0
+    HIGH = B0
+    DO I = 1,60
+       HIGH = 2*HIGH
+       IF (AREA(HIGH) >= PI*B0**2) EXIT
+    END DO
+    DO I = 1,60
+       R = 0.5_DP*(LOW+HIGH)
+       IF (AREA(R) > PI*B0**2) THEN
+          HIGH = R
+       ELSE
+          LOW = R
+       END IF
+    END DO
+    PHI = ACOS(HALF/R)
+    ! Cut sides per jet, relative to an interior jet.
+    CUT = (JETS-1)/JETS
+    A(1) = 1-CUT*2*PHI/PI
+    A(2) = 1-CUT*(1-HALF/R)
+    A(3) = 1-CUT*(2*PHI-SIN(2*PHI))/PI
+  CONTAINS
+    PURE REAL(DP) FUNCTION AREA(RADIUS)
+      REAL(DP), INTENT(IN) :: RADIUS
+      REAL(DP) :: ANGLE
+      ANGLE = ACOS(MIN(1._DP,HALF/RADIUS))
+      AREA = RADIUS**2*(PI-(JETS-1)/JETS*(2*ANGLE-SIN(2*ANGLE)))
+    END FUNCTION AREA
+  END SUBROUTINE MERGED_SECTION
 
   ! Move only over mesh edges. Keep the metre offset from the chosen
   ! node, including the part smaller than one control volume.
@@ -368,7 +473,9 @@ MODULE MOD_PLUME
     REAL(DP) :: SAFE_STEP,HIT_STEP,DX(2),NEW_DEPTH
     LOGICAL :: BOTTOM
     REAL(SP) :: PRESSURE_DEPTH
-    INTEGER :: L, ELEM
+    INTEGER :: L, ELEM, ITER
+    REAL(DP) :: LOW, HIGH, FACTOR
+    REAL(DP) :: A(3), B0, HALF, SIN_LINE
     CHARACTER(LEN=16) :: REASON
     IF (D(NODE) <= ZERO .OR. ART1(NODE) <= ZERO .OR. NTVE(NODE) <= 0) &
          CALL FATAL_ERROR("Lagrangian plume requires wet cells with adjacent elements")
@@ -407,7 +514,17 @@ MODULE MOD_PLUME
           EXIT
        END IF
        B = SQRT(P%Q/(P%JETS*PI*SPEED))
-       IF (P%JETS > 1 .AND. 2*B >= SPACING) THEN
+       A = 1
+       IF (P%JETS > 1 .AND. PLUME_MERGE == 'gradual') THEN
+          ! Effective spacing shrinks as the line turns along the current.
+          SIN_LINE = 1
+          IF (PLUME_DIFFUSOR_BEARING > -999._SP .AND. NORM2(CURRENT) > 1.E-6_DP) &
+               SIN_LINE = ABS(SIN(PLUME_DIFFUSOR_BEARING*DEG2RAD)*CURRENT(2) &
+                             -COS(PLUME_DIFFUSOR_BEARING*DEG2RAD)*CURRENT(1))/NORM2(CURRENT)
+          HALF = 0.5_DP*SPACING*MAX(SIN_LINE,SIN(20*REAL(DEG2RAD,DP)))
+          B0 = B
+          CALL MERGED_SECTION(B0,HALF,P%JETS,B,A)
+       ELSE IF (P%JETS > 1 .AND. 2*B >= SPACING) THEN
           B = B*SQRT(P%JETS)
           P%JETS = 1
           P%DS = 0  ! no artificial expansion term across the merger
@@ -416,7 +533,29 @@ MODULE MOD_PLUME
        END IF
        IF (PRESENT(TRACE_UNIT) .AND. P%STEPS == 0) &
             WRITE(TRACE_UNIT,*) 'POINT ',GID,K,0._DP,0._DP,P%DEPTH,B,P%Q,P%JETS
-       RATE = LAGRANGIAN_RATE(P,CURRENT,GP,B,SPEED)
+       RATE = LAGRANGIAN_RATE(P,CURRENT,GP,B,SPEED,A)
+       IF (PLUME_OVERLAP == 'stop') THEN
+          IF (CURVATURE(P%VEL,CURRENT,GP,RATE/P%Q)*B > 1) THEN
+             REASON = "overlap"
+             DONE = .TRUE.
+             EXIT
+          END IF
+       ELSE IF (PLUME_OVERLAP == 'um3') THEN
+          IF (2*B*CURVATURE(P%VEL,CURRENT,GP,RATE/P%Q) > 1) THEN
+             ! Factor = R/(2b), with R following from the reduced entrainment.
+             LOW = 0
+             HIGH = 1
+             DO ITER = 1,40
+                FACTOR = 0.5_DP*(LOW+HIGH)
+                IF (FACTOR*2*B*CURVATURE(P%VEL,CURRENT,GP,FACTOR*RATE/P%Q) > 1) THEN
+                   HIGH = FACTOR
+                ELSE
+                   LOW = FACTOR
+                END IF
+             END DO
+             RATE = RATE*LOW
+          END IF
+       END IF
        ! Resolve radius, cell geometry, acceleration and dilution.
        STEP = MIN(60._DP,MIN(0.1_DP*B,0.05_DP*DZ_CELL,0.1_DP*SQRT(REAL(ART1(NODE),DP)), &
                   MAX_LENGTH-P%LENGTH)/SPEED)
@@ -514,6 +653,8 @@ MODULE MOD_PLUME
 # if defined (FABM)
     REAL(SP), ALLOCATABLE :: BUFFER(:,:)
 # endif
+    INTEGER :: ROW, NROW, NJOB, JOB
+    REAL(DP) :: SHARE
 
     FLXPLM = 0.0_SP
     TPLM = T1
@@ -551,7 +692,10 @@ MODULE MOD_PLUME
 
     ! For MTT one owner integrates each source column. PATH holds footprint area
     ! and signed volume per layer (negative intake, positive discharge).
-    ALLOCATE(PATH(2,KBM1,NUMPLM_GL),OUTLET(NUMPLM_GL))
+    ! One job per source and diffuser row: JOB = II+(ROW-1)*NUMPLM_GL
+    NROW = MAX(1,COUNT(PLUME_PORT_COUNT > 0))
+    NJOB = NROW*NUMPLM_GL
+    ALLOCATE(PATH(2,KBM1,NJOB),OUTLET(NJOB))
     PATH = 0.0_SP
     DO II = 1,NUMPLM_GL
        IF (FORCING(1,II) <= ZERO) CYCLE
@@ -567,16 +711,31 @@ MODULE MOD_PLUME
 
     ! Accumulate on owned cells only. No discharge changes the ambient
     ! water seen by another plume, even for overlapping footprints.
-    ALLOCATE(NODES(MT),WEIGHT(MT),TRANSPORT(2+NFAB,NUMPLM_GL))
-    IF (LAGRANGIAN) ALLOCATE(RELEASE(NUMPLM_GL))
+    ALLOCATE(NODES(MT),WEIGHT(MT),TRANSPORT(2+NFAB,NJOB))
+    IF (LAGRANGIAN) ALLOCATE(RELEASE(NJOB))
     TRANSPORT = 0.0_DP
     DO II = 1,NUMPLM_GL
        IF (FORCING(1,II) <= ZERO) CYCLE
-       IF (OWNED_PLUME_NODE(SOURCE(1,II)) > 0) TRANSPORT(:,II) = REAL(FORCING(1,II),DP)*FORCING(2:,II)
+       JOB = II
        IF (LAGRANGIAN) THEN
-          CALL TRACK_LAGRANGIAN(II)
+          ! MAX_PORT_ROWS slots; empty ones are skipped. Flow by port area.
+          JOB = II-NUMPLM_GL
+          DO ROW = 1,MAX_PORT_ROWS
+             SHARE = 1
+             IF (ANY(PLUME_PORT_COUNT > 0)) THEN
+                IF (PLUME_PORT_COUNT(ROW) == 0) CYCLE
+                SHARE = PLUME_PORT_COUNT(ROW)*REAL(PLUME_PORT_RADIUS(ROW),DP)**2 &
+                     /SUM(PLUME_PORT_COUNT*REAL(PLUME_PORT_RADIUS,DP)**2)
+             END IF
+             JOB = JOB+NUMPLM_GL
+             IF (OWNED_PLUME_NODE(SOURCE(1,II)) > 0) &
+                  TRANSPORT(:,JOB) = SHARE*FORCING(1,II)*FORCING(2:,II)
+             CALL TRACK_LAGRANGIAN(II,ROW,SHARE)
+             IF (.NOT.ANY(PLUME_PORT_COUNT > 0)) EXIT
+          END DO
           CYCLE
        END IF
+       IF (OWNED_PLUME_NODE(SOURCE(1,II)) > 0) TRANSPORT(:,II) = REAL(FORCING(1,II),DP)*FORCING(2:,II)
        OUTLET(II) = MAXLOC(PATH(2,:,II),DIM=1)
        IF (PATH(2,OUTLET(II),II) <= ZERO) CALL FATAL_ERROR("Missing plume discharge")
        CALL EXTEND_FOOTPRINT(II,SOURCE(1,II),MAXVAL(PATH(1,:,II)))
@@ -588,30 +747,31 @@ MODULE MOD_PLUME
     IF (PAR) CALL MPI_ALLREDUCE(MPI_IN_PLACE,TRANSPORT,SIZE(TRANSPORT),MPI_DP,MPI_SUM,MPI_COMM_WORLD,IERR)
 # endif
 
-    DO II = 1,NUMPLM_GL
+    DO JOB = 1,NJOB
+       II = MOD(JOB-1,NUMPLM_GL)+1
        IF (FORCING(1,II) <= ZERO) CYCLE
        IF (LAGRANGIAN) THEN
-          NUM = RELEASE(II)%COUNT
+          NUM = RELEASE(JOB)%COUNT
        ELSE
           K = OUTLET(II)
           CALL PLUME_WEIGHTS(II,PATH(1,K,II),NODES,WEIGHT,NUM)
        END IF
        DO I = 1,NUM
           IF (LAGRANGIAN) THEN
-             J = RELEASE(II)%CELL(I)%NODE
-             K = RELEASE(II)%CELL(I)%LAYER
-             PART = REAL(RELEASE(II)%CELL(I)%WEIGHT,SP)
+             J = RELEASE(JOB)%CELL(I)%NODE
+             K = RELEASE(JOB)%CELL(I)%LAYER
+             PART = REAL(RELEASE(JOB)%CELL(I)%WEIGHT,SP)
           ELSE
              J = NODES(I)
              PART = WEIGHT(I)
           END IF
           OLD_FLUX = FLXPLM(J,K)
-          NEW_FLUX = OLD_FLUX+PART*PATH(2,OUTLET(II),II)
+          NEW_FLUX = OLD_FLUX+PART*PATH(2,OUTLET(JOB),JOB)
           IF (NEW_FLUX == ZERO) CALL FATAL_ERROR("Cancelling plume fluxes in one cell")
-          TPLM(J,K) = (OLD_FLUX*TPLM(J,K)+PART*TRANSPORT(1,II))/NEW_FLUX
-          SPLM(J,K) = (OLD_FLUX*SPLM(J,K)+PART*TRANSPORT(2,II))/NEW_FLUX
+          TPLM(J,K) = (OLD_FLUX*TPLM(J,K)+PART*TRANSPORT(1,JOB))/NEW_FLUX
+          SPLM(J,K) = (OLD_FLUX*SPLM(J,K)+PART*TRANSPORT(2,JOB))/NEW_FLUX
 # if defined (FABM)
-          IF (FABM_MODEL) FABMPLM(J,K,:) = (OLD_FLUX*FABMPLM(J,K,:)+PART*TRANSPORT(3:,II))/NEW_FLUX
+          IF (FABM_MODEL) FABMPLM(J,K,:) = (OLD_FLUX*FABMPLM(J,K,:)+PART*TRANSPORT(3:,JOB))/NEW_FLUX
 # endif
           FLXPLM(J,K) = NEW_FLUX
        END DO
@@ -649,16 +809,18 @@ MODULE MOD_PLUME
          VOLUME = FLXPLM(J,K)
          FLXPLM(J,K) = FLXPLM(J,K)-FLOW*WEIGHT(I)
          VOLUME = VOLUME-FLXPLM(J,K)
-         TRANSPORT(1,II) = TRANSPORT(1,II)+VOLUME*T1(J,K)
-         TRANSPORT(2,II) = TRANSPORT(2,II)+VOLUME*S1(J,K)
+         TRANSPORT(1,JOB) = TRANSPORT(1,JOB)+VOLUME*T1(J,K)
+         TRANSPORT(2,JOB) = TRANSPORT(2,JOB)+VOLUME*S1(J,K)
 # if defined (FABM)
-         IF (FABM_MODEL) TRANSPORT(3:,II) = TRANSPORT(3:,II)+VOLUME*FABM_ALL(J,K,:)
+         IF (FABM_MODEL) TRANSPORT(3:,JOB) = TRANSPORT(3:,JOB)+VOLUME*FABM_ALL(J,K,:)
 # endif
       END DO
     END SUBROUTINE APPLY_INTAKE
 
-    SUBROUTINE TRACK_LAGRANGIAN(ID)
-      INTEGER, INTENT(IN) :: ID
+    SUBROUTINE TRACK_LAGRANGIAN(ID,IROW,SHARE_OF_FLOW)
+      INTEGER, INTENT(IN) :: ID, IROW
+      REAL(DP), INTENT(IN) :: SHARE_OF_FLOW
+      REAL(DP) :: VANGLE, HANGLE
       TYPE(LAGRANGIAN_STATE) :: P
       INTEGER :: GID, NODE, NEXT, LEVEL
       LOGICAL :: DONE
@@ -674,7 +836,7 @@ MODULE MOD_PLUME
       P%START = SOURCE(2,ID)
       SPACING = 0
       RADIUS = PLUMES(ID)%RADIUS
-      IF (PLUME_DIFFUSOR_ON) THEN
+      IF (PLUME_DIFFUSOR_ON .AND. .NOT.ANY(PLUME_PORT_COUNT > 0)) THEN
          P%JETS = PLUME_DIFFUSOR_UP
          RADIUS = PLUME_DIFFUSOR_RADIUS
          SPACING = PLUME_DIFFUSOR_DISTANCE
@@ -682,15 +844,25 @@ MODULE MOD_PLUME
               CALL FATAL_ERROR("lagrangian supports integer upward ports only")
          IF (P%JETS > 1 .AND. SPACING < 2*RADIUS) CALL FATAL_ERROR("Overlapping Lagrangian plume ports")
       END IF
+      IF (PLUME_DIFFUSOR_ON) SPACING = PLUME_DIFFUSOR_DISTANCE
+      VANGLE = PLUMES(ID)%VERTICAL_ANGLE
+      HANGLE = PLUMES(ID)%HORIZONTAL_ANGLE
+      IF (ANY(PLUME_PORT_COUNT > 0)) THEN
+         P%JETS = PLUME_PORT_COUNT(IROW)
+         RADIUS = PLUME_PORT_RADIUS(IROW)
+         VANGLE = PLUME_PORT_VANGLE(IROW)
+         HANGLE = PLUME_PORT_HANGLE(IROW)
+         IF (P%JETS > 1 .AND. SPACING < 2*RADIUS) CALL FATAL_ERROR("Overlapping Lagrangian plume ports")
+      END IF
       IF (RADIUS <= 0) CALL FATAL_ERROR("Lagrangian plume requires a positive source radius")
       IF (LAGRANGIAN_MAX_SD <= 0) CALL FATAL_ERROR("LAGRANGIAN_MAX_SD must be positive")
       MAX_LENGTH = LAGRANGIAN_MAX_SD*2*RADIUS
-      P%Q = FORCING(1,ID)
+      P%Q = SHARE_OF_FLOW*FORCING(1,ID)
       P%TEMP = FORCING(2,ID)
       P%SALT = FORCING(3,ID)
       ! The same instantaneous Q drives speed, entrainment and scalar loads.
       P%VEL = (P%Q/(P%JETS*PI*RADIUS**2))* &
-           PIPE_DIRECTION(PLUMES(ID)%VERTICAL_ANGLE,PLUMES(ID)%HORIZONTAL_ANGLE)
+           PIPE_DIRECTION(VANGLE,HANGLE)
       IF (PLUMES(ID)%HEIGHT > 0) THEN
          ! Recompute depth only at the source for each hydrodynamic update.
          NODE = OWNED_PLUME_NODE(GID)
@@ -789,9 +961,9 @@ MODULE MOD_PLUME
       END DO
       ! Keep the total flow at the terminal index. Each receiving cell has
       ! its own sigma index and the same area fraction for every transport.
-      CALL TERMINAL_WEIGHTS(ID,GID,P%OFFSET,P%DEPTH,P%VEL,AREA,RELEASE(ID))
-      OUTLET(ID) = LEVEL
-      PATH(:,LEVEL,ID) = [AREA,REAL(P%Q,SP)]
+      CALL TERMINAL_WEIGHTS(ID,GID,P%OFFSET,P%DEPTH,P%VEL,AREA,RELEASE(JOB))
+      OUTLET(JOB) = LEVEL
+      PATH(:,LEVEL,JOB) = [AREA,REAL(P%Q,SP)]
     END SUBROUTINE TRACK_LAGRANGIAN
 
     SUBROUTINE RISE(ID,INODE)
