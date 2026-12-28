@@ -41,6 +41,7 @@ program plume_regression
   call ieee_set_halting_mode(ieee_overflow, .true.)
   dbg_lvl = 0
   allocate(plumes(2))
+  plume_model = 'MTT'
   plumes%radius = 0.1_sp
 # if defined (MULTIPROCESSOR)
   if (nprocs > 2) then
@@ -79,8 +80,6 @@ program plume_regression
   tplmdis = 8.0_sp
   splmdis = 32.0_sp
   qplmdis = 0.05_sp
-  plume_diffusor_on = .false.
-  plume_diffusor_distance = 0.0_sp
 # if defined (MULTIPROCESSOR)
   ! Node 1 is shared. The last internal owner supplies its column.
   if (par) then
@@ -189,11 +188,9 @@ program plume_regression
   splmdis = 32.0_sp
   call run_case
   reference = flxplm
-  plume_diffusor_on = .true.
-  plume_diffusor_up = 1.0_sp
-  plume_diffusor_down = 0.0_sp
-  plume_diffusor_radius = plumes(1)%radius
-  plume_diffusor_distance = 0.4_sp
+  plumes(1)%port_count(1) = 1
+  plumes(1)%port_radius(1) = plumes(1)%radius
+  plumes(1)%port_spacing = 0.4_sp
   call run_case
   if (any(flxplm /= reference)) error stop 'single port differs from pipe'
 
@@ -201,30 +198,33 @@ program plume_regression
   ! cross half the 0.19 m spacing on substep 5 of 10. The remaining
   ! half layer sees one jet with four times the momentum flux of one port.
   splmdis = 34.0_sp
-  plume_diffusor_up = 4.0_sp
-  plume_diffusor_radius = 0.03_sp
-  plume_diffusor_distance = 0.19_sp
+  plumes(1)%port_count(1) = 4
+  plumes(1)%port_radius(1) = 0.03_sp
+  plumes(1)%port_spacing = 0.19_sp
   call run_case
-  expected = -0.14_sp*qplmdis(1)/(4.0_sp*plume_diffusor_radius)
+  expected = -0.14_sp*qplmdis(1)/(4.0_sp*plumes(1)%port_radius(1))
   if (abs(flxplm(1,kbm1)-3*expected) > 2.e-6_sp) error stop 'incorrect merger height'
   if (abs(flxplm(1,kbm1-1)-2*expected) > 2.e-6_sp) error stop 'merged jet restarted'
-  plume_diffusor_distance = 1000.0_sp
+  plumes(1)%port_spacing = 1000.0_sp
   call run_case
   if (abs(flxplm(1,kbm1)-4*expected) > 2.e-6_sp) error stop 'jets merged too early'
 
-  plume_diffusor_on = .false.
+  call single_pipes
   numplm_gl = 2
   qplmdis = [0.05_sp,0.02_sp]
   splmdis = [32.0_sp,31.0_sp]
   tplmdis = [8.0_sp,9.0_sp]
   call run_case
-  plume_diffusor_on = .true.
-  plume_diffusor_distance = 0.4_sp
+  do rank = 1,2
+     plumes(rank)%port_count(1) = 4
+     plumes(rank)%port_radius(1) = 0.03_sp
+     plumes(rank)%port_spacing = 0.4_sp
+  end do
   call run_case
-  plume_diffusor_distance = 1000.0_sp
+  plumes%port_spacing = 1000.0_sp
   call run_case
   ! One source releases inside the entrainment path of another source.
-  plume_diffusor_on = .false.
+  call single_pipes
   ksigplm = [15,kbm1]
   qplmdis = [0.001_sp,0.05_sp]
   splmdis = [36.0_sp,32.0_sp]
@@ -245,6 +245,15 @@ program plume_regression
   call mpi_finalize(ierr)
 # endif
 contains
+  subroutine single_pipes
+    integer :: i
+    do i = 1,size(plumes)
+       plumes(i)%port_count = 0
+       plumes(i)%port_radius = pipe_radius_unset
+       plumes(i)%port_spacing = 0
+    end do
+  end subroutine single_pipes
+
   subroutine lagrangian_grid(ids)
     integer, intent(in) :: ids(:)
     integer :: i
@@ -298,19 +307,23 @@ contains
     splmdis = 32
     call run_case
     reference = flxplm
-    plume_diffusor_on = .true.
-    plume_diffusor_up = 1
-    plume_diffusor_radius = plumes(1)%radius
+    plumes(1)%port_count(1) = 1
+    plumes(1)%port_radius(1) = plumes(1)%radius
     call run_case
     if (any(reference /= flxplm)) error stop 'lagrangian pipe and port differ'
-    plume_diffusor_up = 4
-    plume_diffusor_distance = 0.25_sp
+    plumes(1)%port_count(1) = 4
+    plumes(1)%port_spacing = 0.25_sp
     call run_case
     reference = flxplm
-    plume_diffusor_distance = 1000
+    plumes(1)%port_spacing = 1000
     call run_case
     if (reference(2,1) >= flxplm(2,1)) error stop 'lagrangian merger'
-    plume_diffusor_on = .false.
+    ! Two identical rows of two ports carry the same total flow.
+    plumes(1)%port_count(1:2) = 2
+    plumes(1)%port_radius(1:2) = plumes(1)%radius
+    call run_case
+    if (abs(sum(flxplm)-qplmdis(1)) > 1.e-3_sp*qplmdis(1)) error stop 'rows lost discharge'
+    call single_pipes
 
     u = 0.2_sp
     call run_case
@@ -398,7 +411,7 @@ contains
     ! The terminal disc extends into node 2 although the original area
     ! ring has only node 1. This must hold on the two MPI owners too.
     inodeplm(1) = 1
-    plumes(1)%height = 20
+    plumes(1)%height_above_bed = 20
     plumes(1)%vertical_angle = 0
     plumes(1)%horizontal_angle = atan2(3._dp,1._dp)/deg2rad
     lagrangian_max_sd = sqrt(10._sp)/(2*plumes(1)%radius)
@@ -459,7 +472,7 @@ contains
     end if
     plumes(1)%vertical_angle = 0
     plumes(1)%horizontal_angle = 90
-    plumes(1)%height = 0.25_sp
+    plumes(1)%height_above_bed = 0.25_sp
     call run_case
     if (any(flxplm(3,:)/=0)) error stop 'horizontal bed contact'
     if (serial) then
@@ -468,14 +481,14 @@ contains
        ! Q*speed is constant for this neutral jet. No entrainment past contact.
        if (abs(flux-2.5_dp*flow)>1.e-6_dp) error stop 'flow at contact'
     end if
-    plumes(1)%height = plumes(1)%radius
+    plumes(1)%height_above_bed = plumes(1)%radius
     call run_case
     if (serial) then
        call bed_trace(centre,radius,flux)
        if (abs(flux-flow)>1.e-7_dp) error stop 'nozzle already touching'
     end if
     plumes(1)%vertical_angle = -90
-    plumes(1)%height = 1.5_sp
+    plumes(1)%height_above_bed = 1.5_sp
     call run_case
     if (serial) then
        call bed_trace(centre,radius,flux)
@@ -529,14 +542,14 @@ contains
     tplmdis = 8
     ksigplm = -1
     lagrangian_max_sd = 10
-    record = '&NML_PLUME PLUME_GRID_LOCATION=2, PIPE_RADIUS=0.10, PLUME_F=2.5, ' // &
+    record = '&NML_PLUME PLUME_GRID_LOCATION=2, PIPE_RADIUS=0.10, PLUME_HEIGHT_ABOVE_BED=2.5, ' // &
          'PLUME_VERTICAL_ANGLE=0., PLUME_HORIZONTAL_ANGLE=0. /'
     read(record,nml=nml_plume)
     inodeplm(1) = plume_grid_location
-    plumes(1)%radius = pipe_radius
-    plumes(1)%height = plume_f
-    plumes(1)%vertical_angle = plume_vertical_angle
-    plumes(1)%horizontal_angle = plume_horizontal_angle
+    plumes(1)%radius = pipe_radius(1)
+    plumes(1)%height_above_bed = plume_height_above_bed
+    plumes(1)%vertical_angle = plume_vertical_angle(1)
+    plumes(1)%horizontal_angle = plume_horizontal_angle(1)
     call check_pipe_source(plumes(1))
     qplmdis = real(pi*0.1_dp**2*1.2_dp,sp)
     call run_case
@@ -548,12 +561,12 @@ contains
     if (abs(flxplm(3,28)-0.5_sp*reference(3,28)) > 1.e-5_sp*abs(reference(3,28))) &
          error stop 'horizontal pipe ignored Q change'
     ! Same direction at the equivalent sigma centre.
-    plumes(1)%height = -1
+    plumes(1)%height_above_bed = -1
     ksigplm(1) = 28
     call check_pipe_source(plumes(1))
     call run_case
     if (flxplm(3,28) <= 0) error stop 'angle at sigma layer'
-    plumes(1)%height = 2.5_sp
+    plumes(1)%height_above_bed = 2.5_sp
     ksigplm(1) = -1
     plumes(1)%horizontal_angle = 180
     call run_case
@@ -577,7 +590,7 @@ contains
     plumes(1)%vertical_angle = -plumes(1)%vertical_angle
     call run_case
     if (flxplm(3,30) <= 0) error stop 'downward pipe failed'
-    plumes(1)%height = 1.5_sp
+    plumes(1)%height_above_bed = 1.5_sp
     call run_case
     ! The lower edge now touches at x=0.963 m, before the node switch
     ! at 1 m. Waiting for centreline contact would release at node 3.
@@ -588,7 +601,7 @@ contains
     if (any(flxplm /= 0)) error stop 'zero Q left pipe active'
 
     ! Inclined bed-relative and vertical sigma sources coexist.
-    plumes(1)%height = 2.5_sp  ! keep this routing check clear of the bed
+    plumes(1)%height_above_bed = 2.5_sp  ! keep this routing check clear of the bed
     numplm_gl = 2
     inodeplm = [2,1]
     ksigplm = [-1,10]
@@ -601,9 +614,9 @@ contains
     ! two neutral vertical jets must travel 2 m and 4 m respectively.
     record = '&NML_PLUME PLUME_GRID_LOCATION=3, PIPE_RADIUS=0.20 /'
     read(record,nml=nml_plume)
-    plumes(2)%radius = pipe_radius
+    plumes(2)%radius = pipe_radius(1)
     inodeplm = [1,plume_grid_location]
-    plumes%height = 6.5_sp
+    plumes%height_above_bed = 6.5_sp
     plumes%vertical_angle = 90
     plumes%horizontal_angle = 0
     ksigplm = -1
@@ -636,8 +649,7 @@ contains
     kbm1 = kb-1
     numplm_gl = 2
     sea_water_density_function = sw_dens2
-    plume_diffusor_on = .false.
-    plume_diffusor_distance = 0.0_sp
+    call single_pipes
     plumes(2)%radius = 0.12_sp
 # if defined (FABM)
     fabm_model = .false.
@@ -655,7 +667,7 @@ contains
     do step = 1,size(levels)
        if (step >= size(levels)-1) plume_model = 'lagrangian'
        if (step == size(levels)) then
-          plumes(1)%height = 3.5_sp
+          plumes(1)%height_above_bed = 3.5_sp
           plumes(1)%vertical_angle = atan(0.2_dp)/deg2rad
           plumes(1)%horizontal_angle = 90
        end if
@@ -667,7 +679,7 @@ contains
     end do
     if (any(truth(:,1,1,3) <= 0)) error stop 'test plume did not span the chain'
     plume_model = 'MTT'
-    plumes(1)%height = -1
+    plumes(1)%height_above_bed = -1
     plumes(1)%vertical_angle = 90
     plumes(1)%horizontal_angle = 0
     deallocate(u,v,ntve,nbve,z,vx,vy,lon,lat)
@@ -728,7 +740,7 @@ contains
     do step = 1,size(levels)
        if (step >= size(levels)-1) plume_model = 'lagrangian'
        if (step == size(levels)) then
-          plumes(1)%height = 3.5_sp
+          plumes(1)%height_above_bed = 3.5_sp
           plumes(1)%vertical_angle = atan(0.2_dp)/deg2rad
           plumes(1)%horizontal_angle = 90
        end if

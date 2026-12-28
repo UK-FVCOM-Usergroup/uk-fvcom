@@ -42,47 +42,21 @@ MODULE MOD_PLUME
     IMPLICIT NONE
     SAVE
 	
-    CHARACTER(LEN=16) :: PLUME_MODEL = 'MTT'
+    CHARACTER(LEN=16) :: PLUME_MODEL = 'lagrangian'
     REAL(SP) :: LAGRANGIAN_MAX_SD = 350._SP
     ! Lagrangian elements with strong bending: 'none' (unchanged), 'stop' (end
     ! the plume when radius > radius of curvature R) or 'um3' (scale the
     ! entrainment by R/diameter when R < diameter)
-    CHARACTER(LEN=8) :: PLUME_OVERLAP = 'none'
+    CHARACTER(LEN=8) :: PLUME_SHARP_TILT = 'um3'
     ! Merging of jets from multiport diffusers: 'sudden' or 'gradual'
-    CHARACTER(LEN=8) :: PLUME_MERGE = 'sudden'
-    ! Compass bearing of the diffuser line (degrees). Unset: across the current.
-    REAL(SP) :: PLUME_DIFFUSOR_BEARING = -999._SP
-    ! Diffuser rows (lagrangian): ports in a row share direction and radius.
-    ! Angles are as for PLUME_VERTICAL_ANGLE and PLUME_HORIZONTAL_ANGLE.
-    INTEGER, PARAMETER :: MAX_PORT_ROWS = 10
-    INTEGER :: PLUME_PORT_COUNT(MAX_PORT_ROWS) = 0
-    REAL(SP) :: PLUME_PORT_VANGLE(MAX_PORT_ROWS) = 90._SP
-    REAL(SP) :: PLUME_PORT_HANGLE(MAX_PORT_ROWS) = 0._SP
-    REAL(SP) :: PLUME_PORT_RADIUS(MAX_PORT_ROWS) = 0._SP
-    LOGICAL PLUME_CALCULATE_ON
-    LOGICAL PLUME_DIFFUSOR_ON
-    INTEGER(SP) :: PLUME_RELEASE_NODEID          ! GLOBAL NODE ID WHERE PLUME IS RELEASED
-    INTEGER(SP) :: PLUME_RELEASE_SIGMALAYER      ! THE SIGMA LAYER WHERE PLUME IS RELEASED
-    REAL(SP)    :: PLUME_DIFFUSOR_UP             ! Number of upward ports
-    REAL(SP)    :: PLUME_DIFFUSOR_DOWN           ! Number of downward ports
-    REAL(SP)    :: PLUME_DIFFUSOR_DISTANCE       ! Distance between diffusors
-    REAL(SP)    :: PLUME_DIFFUSOR_RADIUS         ! Radius of the plume source
-    REAL(SP)    :: PLUME_DIFFUSOR_DEPTH          ! Depth between bottom and diffusor
-    ! PIPE_RADIUS here is a fallback for pre-09 run files only.
+    CHARACTER(LEN=8) :: PLUME_MERGE = 'gradual'
 
     NAMELIST /NML_PLUME_CALCULATED/            &
-    & PLUME_MODEL, LAGRANGIAN_MAX_SD, PLUME_CALCULATE_ON,                      &
-    & PLUME_OVERLAP,                           &
-    & PLUME_MERGE, PLUME_DIFFUSOR_BEARING,     &
-    & PLUME_PORT_COUNT, PLUME_PORT_VANGLE,     &
-    & PLUME_PORT_HANGLE, PLUME_PORT_RADIUS,    &
-    & PLUME_DIFFUSOR_ON,                       &
-    & PLUME_DIFFUSOR_UP,                       &
-    & PLUME_DIFFUSOR_DOWN,                     &
-    & PLUME_DIFFUSOR_DISTANCE,                 &
-    & PLUME_DIFFUSOR_RADIUS,                   &
-    & PLUME_DIFFUSOR_DEPTH,                    &
-    & PIPE_RADIUS
+    & PLUME_MODEL, LAGRANGIAN_MAX_SD,                                          &
+    & PLUME_SHARP_TILT,                           &
+    & PLUME_MERGE
+    ! Diffuser line of the source being tracked.
+    REAL(SP), PRIVATE :: LINE_BEARING = -999._SP
 	
     ! Fluxes describe one of JETS identical rising jets. After coalescence
     ! they describe the entire plume and JETS is one.
@@ -102,6 +76,7 @@ MODULE MOD_PLUME
 
     PRIVATE :: LAGRANGIAN_RATE, LAGRANGIAN_NEIGHBOUR, LAGRANGIAN_SEGMENT
     PRIVATE :: SOURCE_BUOYANCY, ADVANCE_PLUME, CURVATURE, MERGED_SECTION
+    PRIVATE :: PIPE_ROWS
     CONTAINS
 
 !==============================================================================|
@@ -112,23 +87,10 @@ MODULE MOD_PLUME
       USE control, only : casename
       IMPLICIT NONE
       
-      PLUME_MODEL = 'MTT'
+      PLUME_MODEL = 'lagrangian'
       LAGRANGIAN_MAX_SD = 350._SP
-      PLUME_OVERLAP = 'none'
-      PLUME_MERGE = 'sudden'
-      PLUME_DIFFUSOR_BEARING = -999._SP
-      PLUME_PORT_COUNT = 0
-      PLUME_PORT_VANGLE = 90._SP
-      PLUME_PORT_HANGLE = 0._SP
-      PLUME_PORT_RADIUS = 0._SP
-      PLUME_CALCULATE_ON            =  .FALSE.                
-      PLUME_DIFFUSOR_ON             =  .FALSE. 
-      PLUME_DIFFUSOR_UP             =  0.0_SP
-      PLUME_DIFFUSOR_DOWN           =  0.0_SP
-      PLUME_DIFFUSOR_DISTANCE       =  0.0_SP
-      PLUME_DIFFUSOR_RADIUS         =  0.0_SP
-      PLUME_DIFFUSOR_DEPTH          =  0.0_SP           
-      PIPE_RADIUS                   =  0.0_SP
+      PLUME_SHARP_TILT = 'um3'
+      PLUME_MERGE = 'gradual'
    
       RETURN
       END SUBROUTINE PLUME_CALCULATE_NAMELIST_INITIALIZE
@@ -168,38 +130,19 @@ MODULE MOD_PLUME
       REWIND(NMLUNIT)
 
       ! NAME_LIST_READ has already saved the individual NML_PLUME values.
-      ! Never use the last source as the default for a different pipe.
-      PIPE_RADIUS = 0._SP
       READ(UNIT=NMLUNIT, NML=NML_PLUME_CALCULATED,IOSTAT=ios)
       if(ios .NE. 0 ) Then
         if(DBG_SET(dbg_log)) write(UNIT=IPT,NML=NML_PLUME_CALCULATED) 
-        Call Fatal_error("Can Not Read NameList NML_PLUME_CALCULATED from file: "//trim(FNAME))
+        Call Fatal_error("Can Not Read NML_PLUME_CALCULATED (diffuser settings are now "// &
+             "in NML_PLUME) from file: "//trim(FNAME))
         !"
       end if
       CLOSE(NMLUNIT)
-      IF (PLUME_OVERLAP /= 'none' .AND. PLUME_OVERLAP /= 'stop' .AND. PLUME_OVERLAP /= 'um3') &
-           CALL FATAL_ERROR("PLUME_OVERLAP must be 'none', 'stop' or 'um3'")
+      IF (PLUME_SHARP_TILT /= 'none' .AND. PLUME_SHARP_TILT /= 'stop' .AND. PLUME_SHARP_TILT /= 'um3') &
+           CALL FATAL_ERROR("PLUME_SHARP_TILT must be 'none', 'stop' or 'um3'")
       IF (PLUME_MERGE /= 'sudden' .AND. PLUME_MERGE /= 'gradual') &
            CALL FATAL_ERROR("PLUME_MERGE must be 'sudden' or 'gradual'")
 
-      IF (ANY(PLUME_PORT_COUNT /= 0)) THEN
-         IF (PLUME_MODEL /= 'lagrangian' .OR. .NOT.PLUME_DIFFUSOR_ON) CALL FATAL_ERROR( &
-              "PLUME_PORT_COUNT requires lagrangian with PLUME_DIFFUSOR_ON")
-         IF (ANY(PLUME_PORT_COUNT < 0) .OR. ANY(PLUME_PORT_COUNT > 0 .AND. &
-              (PLUME_PORT_RADIUS <= 0 .OR. ABS(PLUME_PORT_VANGLE) > 90 .OR. &
-               PLUME_PORT_HANGLE < 0 .OR. PLUME_PORT_HANGLE > 360))) &
-              CALL FATAL_ERROR("Invalid plume port row count, radius or angle")
-      END IF
-
-      ! Resolve the legacy default once on each rank. A supplied radius
-      ! must be valid even when a legacy value is present.
-      IF (ALLOCATED(PLUMES) .AND. .NOT.PLUME_DIFFUSOR_ON) THEN
-         DO I = 1,SIZE(PLUMES)
-            IF (PLUMES(I)%RADIUS == PIPE_RADIUS_UNSET) PLUMES(I)%RADIUS = PIPE_RADIUS
-            IF (.NOT.IEEE_IS_FINITE(PLUMES(I)%RADIUS) .OR. PLUMES(I)%RADIUS <= ZERO) &
-                 CALL FATAL_ERROR("Set a positive PIPE_RADIUS in PLUME_INFO_FILE for",PLUMES(I)%NAME)
-         END DO
-      END IF
       END SUBROUTINE PLUME_CALCULATE_NAMELIST_READ
 
 !==============================================================================|
@@ -288,21 +231,53 @@ MODULE MOD_PLUME
     REACHED = .TRUE.
   END SUBROUTINE ADVANCE_PLUME
 
+  ! Port rows of a source. A source without port counts is one row of one port.
+  PURE SUBROUTINE PIPE_ROWS(PIPE,COUNTS,RADII,VANGLES,HANGLES)
+    TYPE(PLUMETYPE), INTENT(IN) :: PIPE
+    INTEGER, INTENT(OUT) :: COUNTS(MAX_PORT_ROWS)
+    REAL(SP), INTENT(OUT) :: RADII(MAX_PORT_ROWS), VANGLES(MAX_PORT_ROWS), HANGLES(MAX_PORT_ROWS)
+    COUNTS = PIPE%PORT_COUNT
+    IF (ALL(COUNTS == 0)) COUNTS(1) = 1
+    RADII = PIPE%PORT_RADIUS
+    VANGLES = PIPE%PORT_VANGLE
+    HANGLES = PIPE%PORT_HANGLE
+    WHERE (RADII == PIPE_RADIUS_UNSET) RADII = PIPE%RADIUS
+    WHERE (VANGLES == PORT_ANGLE_UNSET) VANGLES = REAL(PIPE%VERTICAL_ANGLE,SP)
+    WHERE (HANGLES == PORT_ANGLE_UNSET) HANGLES = REAL(PIPE%HORIZONTAL_ANGLE,SP)
+  END SUBROUTINE PIPE_ROWS
+
   SUBROUTINE CHECK_PIPE_SOURCE(PIPE)
     USE, INTRINSIC :: IEEE_ARITHMETIC, ONLY: IEEE_IS_FINITE
     TYPE(PLUMETYPE), INTENT(IN) :: PIPE
-    IF (.NOT.IEEE_IS_FINITE(PIPE%HEIGHT)) CALL FATAL_ERROR("Non-finite PLUME_F",PIPE%NAME)
-    IF (PIPE%HEIGHT /= -1._SP .AND. PIPE%HEIGHT <= ZERO) &
-         CALL FATAL_ERROR("Set positive PLUME_F or omit it for a sigma layer",PIPE%NAME)
+    INTEGER :: COUNTS(MAX_PORT_ROWS), I
+    REAL(SP) :: RADII(MAX_PORT_ROWS), VANGLES(MAX_PORT_ROWS), HANGLES(MAX_PORT_ROWS)
+    IF (.NOT.IEEE_IS_FINITE(PIPE%HEIGHT_ABOVE_BED)) CALL FATAL_ERROR("Non-finite PLUME_HEIGHT_ABOVE_BED",PIPE%NAME)
+    IF (PIPE%HEIGHT_ABOVE_BED /= -1._SP .AND. PIPE%HEIGHT_ABOVE_BED <= ZERO) &
+         CALL FATAL_ERROR("Set positive PLUME_HEIGHT_ABOVE_BED or omit it for a sigma layer",PIPE%NAME)
     IF (.NOT.IEEE_IS_FINITE(PIPE%VERTICAL_ANGLE) .OR. .NOT.IEEE_IS_FINITE(PIPE%HORIZONTAL_ANGLE)) &
          CALL FATAL_ERROR("Non-finite plume angle",PIPE%NAME)
     IF (ABS(PIPE%VERTICAL_ANGLE) > 90._DP) &
          CALL FATAL_ERROR("PLUME_VERTICAL_ANGLE must be in [-90,90] degrees",PIPE%NAME)
     IF (PIPE%HORIZONTAL_ANGLE < 0._DP .OR. PIPE%HORIZONTAL_ANGLE > 360._DP) &
          CALL FATAL_ERROR("PLUME_HORIZONTAL_ANGLE must be in [0,360] degrees",PIPE%NAME)
-    IF (PLUME_MODEL /= 'lagrangian' .OR. PLUME_DIFFUSOR_ON) THEN
-       IF (PIPE%HEIGHT /= -1._SP .OR. PIPE%VERTICAL_ANGLE /= 90._DP .OR. PIPE%HORIZONTAL_ANGLE /= 0._DP) &
-            CALL FATAL_ERROR("Pipe height and direction require lagrangian with diffusor off",PIPE%NAME)
+    CALL PIPE_ROWS(PIPE,COUNTS,RADII,VANGLES,HANGLES)
+    IF (ANY(COUNTS < 0)) CALL FATAL_ERROR("Negative PLUME_PORT_COUNT",PIPE%NAME)
+    IF (ALL(PIPE%PORT_COUNT == 0) .AND. (ANY(PIPE%PORT_RADIUS /= PIPE_RADIUS_UNSET) .OR. &
+         ANY(PIPE%PORT_VANGLE /= PORT_ANGLE_UNSET) .OR. ANY(PIPE%PORT_HANGLE /= PORT_ANGLE_UNSET))) &
+         CALL FATAL_ERROR("Port settings require PLUME_PORT_COUNT",PIPE%NAME)
+    DO I = 1,MAX_PORT_ROWS
+       IF (COUNTS(I) == 0) CYCLE
+       IF (.NOT.IEEE_IS_FINITE(RADII(I)) .OR. RADII(I) <= ZERO) &
+            CALL FATAL_ERROR("Set a positive PIPE_RADIUS",PIPE%NAME)
+       IF (ABS(VANGLES(I)) > 90 .OR. HANGLES(I) < 0 .OR. HANGLES(I) > 360) &
+            CALL FATAL_ERROR("Invalid plume port angle",PIPE%NAME)
+       IF (COUNTS(I) > 1 .AND. PIPE%PORT_SPACING < 2*RADII(I)) &
+            CALL FATAL_ERROR("PLUME_PORT_SPACING must be at least two port radii",PIPE%NAME)
+    END DO
+    IF (PLUME_MODEL /= 'lagrangian') THEN
+       IF (COUNT(COUNTS > 0) /= 1 .OR. ANY(COUNTS > 0 .AND. VANGLES /= 90) .OR. &
+            ANY(COUNTS > 0 .AND. HANGLES /= 0) .OR. PIPE%HEIGHT_ABOVE_BED /= -1._SP) &
+            CALL FATAL_ERROR("MTT supports one row of vertical ports at a sigma layer",PIPE%NAME)
     END IF
   END SUBROUTINE CHECK_PIPE_SOURCE
 
@@ -518,9 +493,9 @@ MODULE MOD_PLUME
        IF (P%JETS > 1 .AND. PLUME_MERGE == 'gradual') THEN
           ! Effective spacing shrinks as the line turns along the current.
           SIN_LINE = 1
-          IF (PLUME_DIFFUSOR_BEARING > -999._SP .AND. NORM2(CURRENT) > 1.E-6_DP) &
-               SIN_LINE = ABS(SIN(PLUME_DIFFUSOR_BEARING*DEG2RAD)*CURRENT(2) &
-                             -COS(PLUME_DIFFUSOR_BEARING*DEG2RAD)*CURRENT(1))/NORM2(CURRENT)
+          IF (LINE_BEARING > -999._SP .AND. NORM2(CURRENT) > 1.E-6_DP) &
+               SIN_LINE = ABS(SIN(LINE_BEARING*DEG2RAD)*CURRENT(2) &
+                             -COS(LINE_BEARING*DEG2RAD)*CURRENT(1))/NORM2(CURRENT)
           HALF = 0.5_DP*SPACING*MAX(SIN_LINE,SIN(20*REAL(DEG2RAD,DP)))
           B0 = B
           CALL MERGED_SECTION(B0,HALF,P%JETS,B,A)
@@ -534,13 +509,13 @@ MODULE MOD_PLUME
        IF (PRESENT(TRACE_UNIT) .AND. P%STEPS == 0) &
             WRITE(TRACE_UNIT,*) 'POINT ',GID,K,0._DP,0._DP,P%DEPTH,B,P%Q,P%JETS
        RATE = LAGRANGIAN_RATE(P,CURRENT,GP,B,SPEED,A)
-       IF (PLUME_OVERLAP == 'stop') THEN
+       IF (PLUME_SHARP_TILT == 'stop') THEN
           IF (CURVATURE(P%VEL,CURRENT,GP,RATE/P%Q)*B > 1) THEN
              REASON = "overlap"
              DONE = .TRUE.
              EXIT
           END IF
-       ELSE IF (PLUME_OVERLAP == 'um3') THEN
+       ELSE IF (PLUME_SHARP_TILT == 'um3') THEN
           IF (2*B*CURVATURE(P%VEL,CURRENT,GP,RATE/P%Q) > 1) THEN
              ! Factor = R/(2b), with R following from the reduced entrainment.
              LOW = 0
@@ -654,6 +629,8 @@ MODULE MOD_PLUME
     REAL(SP), ALLOCATABLE :: BUFFER(:,:)
 # endif
     INTEGER :: ROW, NROW, NJOB, JOB
+    INTEGER :: COUNTS(MAX_PORT_ROWS)
+    REAL(SP) :: RADII(MAX_PORT_ROWS), VANGLES(MAX_PORT_ROWS), HANGLES(MAX_PORT_ROWS)
     REAL(DP) :: SHARE
 
     FLXPLM = 0.0_SP
@@ -693,14 +670,17 @@ MODULE MOD_PLUME
     ! For MTT one owner integrates each source column. PATH holds footprint area
     ! and signed volume per layer (negative intake, positive discharge).
     ! One job per source and diffuser row: JOB = II+(ROW-1)*NUMPLM_GL
-    NROW = MAX(1,COUNT(PLUME_PORT_COUNT > 0))
+    NROW = 1
+    DO II = 1,NUMPLM_GL
+       NROW = MAX(NROW,COUNT(PLUMES(II)%PORT_COUNT > 0))
+    END DO
     NJOB = NROW*NUMPLM_GL
     ALLOCATE(PATH(2,KBM1,NJOB),OUTLET(NJOB))
     PATH = 0.0_SP
     DO II = 1,NUMPLM_GL
        IF (FORCING(1,II) <= ZERO) CYCLE
        IF (SOURCE(1,II) < 1 .OR. SOURCE(1,II) > MGL) CALL FATAL_ERROR("Invalid plume source node")
-       IF (PLUMES(II)%HEIGHT <= 0 .AND. (SOURCE(2,II) < 1 .OR. SOURCE(2,II) > KBM1)) &
+       IF (PLUMES(II)%HEIGHT_ABOVE_BED <= 0 .AND. (SOURCE(2,II) < 1 .OR. SOURCE(2,II) > KBM1)) &
             CALL FATAL_ERROR("Invalid plume source sigma layer")
        INODE = OWNED_PLUME_NODE(SOURCE(1,II))
        IF (.NOT.LAGRANGIAN .AND. INODE > 0) CALL RISE(II,INODE)
@@ -718,20 +698,17 @@ MODULE MOD_PLUME
        IF (FORCING(1,II) <= ZERO) CYCLE
        JOB = II
        IF (LAGRANGIAN) THEN
-          ! MAX_PORT_ROWS slots; empty ones are skipped. Flow by port area.
+          ! One job per active port row. Flow is shared by port area.
+          CALL PIPE_ROWS(PLUMES(II),COUNTS,RADII,VANGLES,HANGLES)
+          LINE_BEARING = PLUMES(II)%DIFFUSOR_BEARING
           JOB = II-NUMPLM_GL
           DO ROW = 1,MAX_PORT_ROWS
-             SHARE = 1
-             IF (ANY(PLUME_PORT_COUNT > 0)) THEN
-                IF (PLUME_PORT_COUNT(ROW) == 0) CYCLE
-                SHARE = PLUME_PORT_COUNT(ROW)*REAL(PLUME_PORT_RADIUS(ROW),DP)**2 &
-                     /SUM(PLUME_PORT_COUNT*REAL(PLUME_PORT_RADIUS,DP)**2)
-             END IF
+             IF (COUNTS(ROW) == 0) CYCLE
+             SHARE = COUNTS(ROW)*REAL(RADII(ROW),DP)**2/SUM(COUNTS*REAL(RADII,DP)**2,COUNTS > 0)
              JOB = JOB+NUMPLM_GL
              IF (OWNED_PLUME_NODE(SOURCE(1,II)) > 0) &
                   TRANSPORT(:,JOB) = SHARE*FORCING(1,II)*FORCING(2:,II)
              CALL TRACK_LAGRANGIAN(II,ROW,SHARE)
-             IF (.NOT.ANY(PLUME_PORT_COUNT > 0)) EXIT
           END DO
           CYCLE
        END IF
@@ -750,6 +727,8 @@ MODULE MOD_PLUME
     DO JOB = 1,NJOB
        II = MOD(JOB-1,NUMPLM_GL)+1
        IF (FORCING(1,II) <= ZERO) CYCLE
+       ! Sources with fewer rows than NROW leave the remaining jobs empty.
+       IF ((JOB-1)/NUMPLM_GL+1 > MAX(1,COUNT(PLUMES(II)%PORT_COUNT > 0))) CYCLE
        IF (LAGRANGIAN) THEN
           NUM = RELEASE(JOB)%COUNT
        ELSE
@@ -834,26 +813,12 @@ MODULE MOD_PLUME
 # endif
       GID = SOURCE(1,ID)
       P%START = SOURCE(2,ID)
-      SPACING = 0
-      RADIUS = PLUMES(ID)%RADIUS
-      IF (PLUME_DIFFUSOR_ON .AND. .NOT.ANY(PLUME_PORT_COUNT > 0)) THEN
-         P%JETS = PLUME_DIFFUSOR_UP
-         RADIUS = PLUME_DIFFUSOR_RADIUS
-         SPACING = PLUME_DIFFUSOR_DISTANCE
-         IF (PLUME_DIFFUSOR_DOWN /= ZERO .OR. P%JETS < 1 .OR. P%JETS /= ANINT(P%JETS)) &
-              CALL FATAL_ERROR("lagrangian supports integer upward ports only")
-         IF (P%JETS > 1 .AND. SPACING < 2*RADIUS) CALL FATAL_ERROR("Overlapping Lagrangian plume ports")
-      END IF
-      IF (PLUME_DIFFUSOR_ON) SPACING = PLUME_DIFFUSOR_DISTANCE
-      VANGLE = PLUMES(ID)%VERTICAL_ANGLE
-      HANGLE = PLUMES(ID)%HORIZONTAL_ANGLE
-      IF (ANY(PLUME_PORT_COUNT > 0)) THEN
-         P%JETS = PLUME_PORT_COUNT(IROW)
-         RADIUS = PLUME_PORT_RADIUS(IROW)
-         VANGLE = PLUME_PORT_VANGLE(IROW)
-         HANGLE = PLUME_PORT_HANGLE(IROW)
-         IF (P%JETS > 1 .AND. SPACING < 2*RADIUS) CALL FATAL_ERROR("Overlapping Lagrangian plume ports")
-      END IF
+      P%JETS = COUNTS(IROW)
+      RADIUS = RADII(IROW)
+      VANGLE = VANGLES(IROW)
+      HANGLE = HANGLES(IROW)
+      SPACING = PLUMES(ID)%PORT_SPACING
+      IF (P%JETS > 1 .AND. SPACING < 2*RADIUS) CALL FATAL_ERROR("Overlapping Lagrangian plume ports")
       IF (RADIUS <= 0) CALL FATAL_ERROR("Lagrangian plume requires a positive source radius")
       IF (LAGRANGIAN_MAX_SD <= 0) CALL FATAL_ERROR("LAGRANGIAN_MAX_SD must be positive")
       MAX_LENGTH = LAGRANGIAN_MAX_SD*2*RADIUS
@@ -863,13 +828,13 @@ MODULE MOD_PLUME
       ! The same instantaneous Q drives speed, entrainment and scalar loads.
       P%VEL = (P%Q/(P%JETS*PI*RADIUS**2))* &
            PIPE_DIRECTION(VANGLE,HANGLE)
-      IF (PLUMES(ID)%HEIGHT > 0) THEN
+      IF (PLUMES(ID)%HEIGHT_ABOVE_BED > 0) THEN
          ! Recompute depth only at the source for each hydrodynamic update.
          NODE = OWNED_PLUME_NODE(GID)
          IF (NODE > 0) THEN
-            IF (PLUMES(ID)%HEIGHT >= D(NODE)) &
-                 CALL FATAL_ERROR("PLUME_F must be below the current water surface",PLUMES(ID)%NAME)
-            P%DEPTH = REAL(D(NODE),DP)-PLUMES(ID)%HEIGHT
+            IF (PLUMES(ID)%HEIGHT_ABOVE_BED >= D(NODE)) &
+                 CALL FATAL_ERROR("PLUME_HEIGHT_ABOVE_BED must be below the current water surface",PLUMES(ID)%NAME)
+            P%DEPTH = REAL(D(NODE),DP)-PLUMES(ID)%HEIGHT_ABOVE_BED
          END IF
       END IF
       DO
@@ -971,6 +936,7 @@ MODULE MOD_PLUME
       TYPE(PLUME_STATE) :: STATE
       LOGICAL :: REACHED
       INTEGER :: K
+      REAL(SP) :: SPACING
       REAL(SP) :: DEPTH, GRAVITY, N2, LAYER_DZ, RADIUS, ENTRAINED
 
       K = SOURCE(2,ID)
@@ -982,15 +948,14 @@ MODULE MOD_PLUME
       DEPTH = DEPTH+ZISF(INODE)
 # endif
       ! The source geometry determines only the initial jet count and radius.
-      IF (PLUME_DIFFUSOR_ON) THEN
-         STATE%JETS = PLUME_DIFFUSOR_UP+PLUME_DIFFUSOR_DOWN
-         RADIUS = PLUME_DIFFUSOR_RADIUS
-         IF (STATE%JETS < 1.0_SP .OR. RADIUS <= ZERO .OR. 2.0_SP*RADIUS > PLUME_DIFFUSOR_DISTANCE) &
-              CALL FATAL_ERROR("Invalid plume diffusor count, radius or spacing")
-      ELSE
-         STATE%JETS = 1.0_SP
-         RADIUS = PLUMES(ID)%RADIUS
-      END IF
+      CALL PIPE_ROWS(PLUMES(ID),COUNTS,RADII,VANGLES,HANGLES)
+      ROW = MAXLOC(COUNTS,DIM=1)
+      STATE%JETS = COUNTS(ROW)
+      RADIUS = RADII(ROW)
+      SPACING = PLUMES(ID)%PORT_SPACING
+      IF (RADIUS <= ZERO .OR. (STATE%JETS > 1 .AND. 2.0_SP*RADIUS > SPACING)) &
+           CALL FATAL_ERROR("Invalid plume port radius or spacing")
+      IF (STATE%JETS == 1 .AND. SPACING <= ZERO) SPACING = HUGE(1._SP)
       STATE%Q = FORCING(1,ID)/STATE%JETS
       STATE%M = STATE%Q**2/(REAL(PI,SP)*RADIUS**2)
       STATE%B = SOURCE_BUOYANCY(FORCING(3,ID),FORCING(2,ID),DEPTH, &
@@ -1004,7 +969,7 @@ MODULE MOD_PLUME
          LAYER_DZ = DZZ(INODE,K-1)*D(INODE)
          IF (LAYER_DZ <= ZERO) CALL FATAL_ERROR("Non-positive plume layer spacing")
          N2 = MAX(0.0_SP,GRAVITY*(RHO1(INODE,K)-RHO1(INODE,K-1))/LAYER_DZ)
-         CALL ADVANCE_PLUME(STATE,LAYER_DZ,N2,PLUME_DIFFUSOR_DISTANCE,ENTRAINED,REACHED)
+         CALL ADVANCE_PLUME(STATE,LAYER_DZ,N2,SPACING,ENTRAINED,REACHED)
          IF (.NOT.REACHED) EXIT
 
          PATH(2,K,ID) = -ENTRAINED

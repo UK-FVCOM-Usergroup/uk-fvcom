@@ -125,13 +125,11 @@ Build with `ENABLE_PLUME_CALCULATED=ON`. Edit the existing
 `&NML_PLUME_CALCULATED` block in the run namelist, for example
 
 ```fortran
- PLUME_CALCULATE_ON = .TRUE.,
  PLUME_MODEL = 'lagrangian',
- PLUME_DIFFUSOR_ON = .FALSE.,
  LAGRANGIAN_MAX_SD = 350.,
 ```
 
-The model name is case-sensitive. The default remains `MTT`.
+The model name is case-sensitive. The default is `lagrangian`.
 The selection applies to all calculated sources.
 By default a positive discharge starts vertically upward at the specified
 sigma layer centre with the flow rate from `plume_flux`. Zero and negative
@@ -145,11 +143,7 @@ Specify a positive `PIPE_RADIUS` in metres in each `&NML_PLUME` block in
 The radius and time-dependent discharge set the initial speed. The Lagrangian plume
 path limit in metres also scales with the individual diameter.
 
-A legacy `PIPE_RADIUS` in `&NML_PLUME_CALCULATED` applies only to pipes
-with an omitted radius. Remove that line when all pipes have a radius
-in the source file. Missing radii without a fallback and nonpositive
-or nonfinite pipe radii cause an input error. Diffuser ports retain
-`PLUME_DIFFUSOR_RADIUS` in the run namelist.
+Missing radii and nonpositive or nonfinite radii cause an input error.
 
 ### Pipe angles, discharge and height above the bed
 
@@ -163,7 +157,7 @@ pipe in `PLUME_INFO_FILE`. The example represents a horizontal eastward jet,
  PLUME_FILE = 'plume.nc',
  PLUME_GRID_LOCATION = 1234,
  PIPE_RADIUS = 0.10,
- PLUME_F = 2.5,
+ PLUME_HEIGHT_ABOVE_BED = 2.5,
  PLUME_VERTICAL_ANGLE = 0.,
  PLUME_HORIZONTAL_ANGLE = 90.,
 /
@@ -176,7 +170,7 @@ pipe in `PLUME_INFO_FILE`. The example represents a horizontal eastward jet,
   270. Spherical coordinates use east and north. In Cartesian coordinates
   +x and +y define grid east and grid north. Convert true bearings to grid
   bearings before use on a rotated or projected grid.
-* Use `PLUME_SIGMA_LAYER` for a layer centre or `PLUME_F` for metres above
+* Use `PLUME_SIGMA_LAYER` for a layer centre or `PLUME_HEIGHT_ABOVE_BED` for metres above
   the seabed. A positive height takes precedence. The owner computes
   D(t) - f using the local water column at each update. An active pipe
   requires 0 < f < D(t). A pipe above the surface stops the run.
@@ -196,13 +190,25 @@ vertical pipe. Replace any unit on/off flags with physical discharges
 before using old forcing files. Existing sigma sources without angles
 remain vertical. MTT and diffuser sources retain their vertical settings.
 
-With `PLUME_DIFFUSOR_ON`, supply an integer `PLUME_DIFFUSOR_UP` of at least
-one, zero `PLUME_DIFFUSOR_DOWN`, port radius `PLUME_DIFFUSOR_RADIUS` and
-centre spacing `PLUME_DIFFUSOR_DISTANCE` (metres). The ports share Q0
-equally and follow one representative trajectory. At contact (2b reaches
-the spacing) combine into a single jet preserving total volume, scalar and
-momentum flux. This FVCOM approximation omits individual port positions,
-horizontal and downward nozzles, and interaction between separate sources.
+### Diffusers
+
+A diffuser is described in the `&NML_PLUME` block of its source. Ports in a
+row share direction and radius, and up to 10 rows are allowed.
+
+```fortran
+ PLUME_PORT_COUNT = 4, 4, 1,
+ PLUME_HORIZONTAL_ANGLE = 0., 180., 90.,
+ PLUME_VERTICAL_ANGLE = 0., 0., 0.,
+ PIPE_RADIUS = 0.05, 0.05, 0.08,
+ PLUME_PORT_SPACING = 2.0,
+ PLUME_DIFFUSOR_BEARING = 90.,
+```
+
+`PIPE_RADIUS` and the two angles take one value per row. A row without a
+value uses the first one.
+The rows share Q0 by port area. `MTT` accepts one row of vertical ports.
+`PLUME_MERGE` ('gradual', default, or 'sudden') and `PLUME_SHARP_TILT` ('um3', default, 'stop' or
+'none') stay in `&NML_PLUME_CALCULATED`.
 
 ### Equations and numerical limits
 

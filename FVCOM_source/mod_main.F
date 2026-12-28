@@ -720,7 +720,7 @@ MODULE CONTROL
 # if defined(PLUME)	
     !   FOR EXTERNAL PLUME MODEL INPUT FROM NAMELIST, ADDED BY QIN 04/03/2019	
     !--Parameters in NameList NML_PLUME_TYPE
-    CHARACTER(LEN=80) PLUME_KIND ! PERIODIC OR VARIABLE
+    CHARACTER(LEN=80) PLUME_KIND ! ONLY 'variable' IS IMPLEMENTED
     CHARACTER(LEN=80) PLUME_INFO_FILE ! PLUME INFORMATION FILE
     INTEGER PLUME_NUMBER ! THE NUMBER OF PLUMES
 
@@ -739,11 +739,21 @@ MODULE CONTROL
 # if defined (PLUME_CALCULATED)
     ! Pipe radius in metres, set independently for each source.
     REAL(SP), PARAMETER :: PIPE_RADIUS_UNSET = -HUGE(1._SP)
-    REAL(SP) :: PIPE_RADIUS = 0._SP
-    ! Positive F selects a pipe centre fixed above the bed (m).
-    REAL(SP) :: PLUME_F=-1._SP
+    ! Diffuser rows: ports in a row share radius and direction. Value 1 of
+    ! PIPE_RADIUS and the angles applies to rows where none is given.
+    ! All port counts zero: a single pipe.
+    INTEGER, PARAMETER :: MAX_PORT_ROWS = 10
+    REAL(SP), PARAMETER :: PORT_ANGLE_UNSET = -999._SP
+    REAL(SP) :: PIPE_RADIUS(MAX_PORT_ROWS) = PIPE_RADIUS_UNSET
+    ! A positive value fixes the pipe centre this far above the bed (m).
+    REAL(SP) :: PLUME_HEIGHT_ABOVE_BED=-1._SP
     ! Degrees above horizontal and clockwise from grid north.
-    REAL(DP) :: PLUME_VERTICAL_ANGLE=90._DP, PLUME_HORIZONTAL_ANGLE=0._DP
+    REAL(SP) :: PLUME_VERTICAL_ANGLE(MAX_PORT_ROWS) = PORT_ANGLE_UNSET
+    REAL(SP) :: PLUME_HORIZONTAL_ANGLE(MAX_PORT_ROWS) = PORT_ANGLE_UNSET
+    INTEGER :: PLUME_PORT_COUNT(MAX_PORT_ROWS) = 0
+    REAL(SP) :: PLUME_PORT_SPACING = 0._SP
+    ! Compass bearing of the diffuser line. Unset: across the current.
+    REAL(SP) :: PLUME_DIFFUSOR_BEARING = PORT_ANGLE_UNSET
 # endif
     
 
@@ -752,7 +762,9 @@ MODULE CONTROL
          & PLUME_FILE,                      &
          & PLUME_GRID_LOCATION,             &       
 # if defined (PLUME_CALCULATED)
-         & PIPE_RADIUS, PLUME_F, PLUME_VERTICAL_ANGLE, PLUME_HORIZONTAL_ANGLE, &
+         & PIPE_RADIUS, PLUME_HEIGHT_ABOVE_BED, PLUME_VERTICAL_ANGLE, PLUME_HORIZONTAL_ANGLE, &
+         & PLUME_PORT_COUNT, &
+         & PLUME_PORT_SPACING, PLUME_DIFFUSOR_BEARING, &
 # endif
          & PLUME_SIGMA_LAYER
 
@@ -765,8 +777,13 @@ MODULE CONTROL
        INTEGER LOCATION
        INTEGER SIGLAYER
 # if defined (PLUME_CALCULATED)
-       REAL(SP) :: RADIUS=PIPE_RADIUS_UNSET, HEIGHT=-1._SP
+       REAL(SP) :: RADIUS=PIPE_RADIUS_UNSET, HEIGHT_ABOVE_BED=-1._SP
        REAL(DP) :: VERTICAL_ANGLE=90._DP, HORIZONTAL_ANGLE=0._DP
+       INTEGER :: PORT_COUNT(MAX_PORT_ROWS) = 0
+       REAL(SP) :: PORT_RADIUS(MAX_PORT_ROWS) = PIPE_RADIUS_UNSET
+       REAL(SP) :: PORT_VANGLE(MAX_PORT_ROWS) = PORT_ANGLE_UNSET
+       REAL(SP) :: PORT_HANGLE(MAX_PORT_ROWS) = PORT_ANGLE_UNSET
+       REAL(SP) :: PORT_SPACING = 0._SP, DIFFUSOR_BEARING = PORT_ANGLE_UNSET
 # endif
     end type PLUMETYPE
 

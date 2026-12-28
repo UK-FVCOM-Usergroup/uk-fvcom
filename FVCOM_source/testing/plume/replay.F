@@ -6,6 +6,7 @@ program plume_replay
   use eqs_of_state, only: dens2g, fofonoff_millard, jacket_mcdougall
   use iso_fortran_env, only: output_unit
   implicit none
+  real(sp) :: up, down, spacing, radius
   integer :: j, k, max_neighbours, version, ports
   real(sp), allocatable :: pressure(:)
   real(dp) :: old_vector(3)
@@ -38,17 +39,21 @@ program plume_replay
   nt=m
   allocate(plumes(1),inodeplm(1),ksigplm(1),qplmdis(1),splmdis(1),tplmdis(1))
   if (version==2) then
-     read(*,*) inodeplm,ksigplm,plumes(1)%radius,plumes(1)%height, &
+     read(*,*) inodeplm,ksigplm,plumes(1)%radius,plumes(1)%height_above_bed, &
           plumes(1)%vertical_angle,plumes(1)%horizontal_angle
   else
      ! Protocol 1 had no direction fields. Accept only ordinary sigma releases.
-     read(*,*) inodeplm,ksigplm,plumes(1)%radius,plumes(1)%height,old_vector
-     if (plumes(1)%height>0 .or. any(old_vector/=0)) error stop 'Use replay v2 with Q, elevation and bearing'
-     plumes(1)%height=-1
+     read(*,*) inodeplm,ksigplm,plumes(1)%radius,plumes(1)%height_above_bed,old_vector
+     if (plumes(1)%height_above_bed>0 .or. any(old_vector/=0)) error stop 'Use replay v2 with Q, elevation and bearing'
+     plumes(1)%height_above_bed=-1
   end if
   read(*,*) qplmdis,tplmdis,splmdis,lagrangian_max_sd
-  read(*,*) ports,plume_diffusor_up,plume_diffusor_down,plume_diffusor_distance,plume_diffusor_radius
-  plume_diffusor_on=ports/=0
+  read(*,*) ports,up,down,spacing,radius
+  if (ports/=0) then
+     plumes(1)%port_count(1)=nint(up+down)
+     plumes(1)%port_spacing=spacing
+     plumes(1)%port_radius(1)=radius
+  end if
   plumes(1)%name='replay'
   call check_pipe_source(plumes(1))
   allocate(s1(0:m,kb),t1(0:m,kb),rho1(0:m,kb),grav_n(0:m),art1(0:m),d(0:m))
