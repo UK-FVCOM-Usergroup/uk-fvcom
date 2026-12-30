@@ -266,6 +266,10 @@ contains
     lat = 0
     ntve = 1
     nbve(:,1) = [(i,i=1,mt)]
+    ! One unit element per node, so MXPLM and QINPLM are totals.
+    if (allocated(art)) deallocate(art)
+    allocate(art(0:mt))
+    art = 1.0_sp
     u = 0.2_sp
     v = 0
     do i = 1,kb
@@ -278,6 +282,32 @@ contains
     end if
 # endif
   end subroutine lagrangian_grid
+
+  ! Released momentum minus removed momentum must equal the nozzle momentum.
+  subroutine momentum_budget
+    real(sp), parameter :: current(3) = [0.0_sp,0.2_sp,-0.2_sp]
+    real(sp) :: nozzle, mx, my, angle, elevation
+    integer :: i
+    angle = plumes(1)%horizontal_angle
+    plumes(1)%horizontal_angle = 90
+    elevation = plumes(1)%vertical_angle
+    plumes(1)%vertical_angle = 0
+    nozzle = qplmdis(1)**2/(acos(-1.0_sp)*plumes(1)%radius**2) &
+         *cos(plumes(1)%vertical_angle*deg2rad)
+    do i = 1,size(current)
+       u = current(i)
+       call update_plumes_calculated
+       mx = sum(mxplm)-current(i)*sum(qinplm)
+       my = sum(myplm)
+       if (msr) print *, 'momentum budget',current(i),mx,my,nozzle
+       if (sum(qinplm) <= 0) error stop 'no entrainment in momentum test'
+       if (abs(mx-nozzle) > 1.0e-4_sp*sum(abs(mxplm))) error stop 'x momentum budget'
+       if (abs(my) > 1.0e-4_sp*nozzle) error stop 'y momentum budget'
+    end do
+    u = 0
+    plumes(1)%horizontal_angle = angle
+    plumes(1)%vertical_angle = elevation
+  end subroutine momentum_budget
 
   subroutine lagrangian_cases
     integer :: k, peak, release
@@ -293,6 +323,8 @@ contains
     u = 0
     call run_case
     if (flxplm(2,1) <= 0 .or. any(flxplm([1,3],:) /= 0)) error stop 'lagrangian calm rise'
+    call momentum_budget
+    call run_case
     ! In neutral still water, Q/Q0 = 1+2*sqrt(2)*alpha_j*s/b0.
     ! A ten-diameter path ends in layer 28 after traversing 2 m.
     splmdis = 34
@@ -684,6 +716,7 @@ contains
     plumes(1)%horizontal_angle = 0
     deallocate(u,v,ntve,nbve,z,vx,vy,lon,lat)
     deallocate(t1,s1,rho1,art1,grav_n,d,zz,dzz,nbsn,ntsn,flxplm,tplm,splm)
+    deallocate(mxplm,myplm,qinplm,art)
     deallocate(inodeplm,ksigplm,qplmdis,splmdis,tplmdis)
 # if defined (ICESHELF)
     deallocate(zisf)

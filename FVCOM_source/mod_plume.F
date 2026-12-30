@@ -50,11 +50,13 @@ MODULE MOD_PLUME
     CHARACTER(LEN=8) :: PLUME_SHARP_TILT = 'um3'
     ! Merging of jets from multiport diffusers: 'sudden' or 'gradual'
     CHARACTER(LEN=8) :: PLUME_MERGE = 'gradual'
+    ! Let the plume act on the horizontal momentum equations
+    LOGICAL :: PLUME_MOMENTUM = .TRUE.
 
     NAMELIST /NML_PLUME_CALCULATED/            &
     & PLUME_MODEL, LAGRANGIAN_MAX_SD,                                          &
     & PLUME_SHARP_TILT,                           &
-    & PLUME_MERGE
+    & PLUME_MERGE, PLUME_MOMENTUM
     ! Diffuser line of the source being tracked.
     REAL(SP), PRIVATE :: LINE_BEARING = -999._SP
 	
@@ -91,6 +93,7 @@ MODULE MOD_PLUME
       LAGRANGIAN_MAX_SD = 350._SP
       PLUME_SHARP_TILT = 'um3'
       PLUME_MERGE = 'gradual'
+      PLUME_MOMENTUM = .TRUE.
    
       RETURN
       END SUBROUTINE PLUME_CALCULATE_NAMELIST_INITIALIZE
@@ -152,6 +155,9 @@ MODULE MOD_PLUME
       ALLOCATE(FLXPLM(0:MT,KB)) ;            FLXPLM     =   ZERO !  
       ALLOCATE(TPLM(0:MT,KB)) ;              TPLM       =   ZERO ! 
       ALLOCATE(SPLM(0:MT,KB)) ;              SPLM       =   ZERO !
+      ALLOCATE(MXPLM(0:MT,KB)) ;             MXPLM      =   ZERO !
+      ALLOCATE(MYPLM(0:MT,KB)) ;             MYPLM      =   ZERO !
+      ALLOCATE(QINPLM(0:MT,KB)) ;            QINPLM     =   ZERO !
 
 !==============================================================================|
       END SUBROUTINE PLUME_CALCULATE_INIT
@@ -621,6 +627,10 @@ MODULE MOD_PLUME
     ! can exceed the external scalar load by several orders of magnitude.
     REAL(DP), ALLOCATABLE :: TRANSPORT(:,:)
     TYPE(RELEASE_MAP), ALLOCATABLE :: RELEASE(:)
+    ! Horizontal momentum of each job: nozzle momentum plus what is removed
+    ! with the entrained water [m^4/s^2].
+    REAL(DP), ALLOCATABLE :: MOMENTUM(:,:)
+    REAL(DP) :: NOZZLE(3), AROUND
     REAL(SP) :: OLD_FLUX, NEW_FLUX, PART
 # if defined (MULTIPROCESSOR)
     INTEGER :: IERR
@@ -634,6 +644,9 @@ MODULE MOD_PLUME
     REAL(DP) :: SHARE
 
     FLXPLM = 0.0_SP
+    MXPLM = 0.0_SP
+    MYPLM = 0.0_SP
+    QINPLM = 0.0_SP
     TPLM = T1
     SPLM = S1
     NFAB = 0
@@ -694,6 +707,8 @@ MODULE MOD_PLUME
     ALLOCATE(NODES(MT),WEIGHT(MT),TRANSPORT(2+NFAB,NJOB))
     IF (LAGRANGIAN) ALLOCATE(RELEASE(NJOB))
     TRANSPORT = 0.0_DP
+    ALLOCATE(MOMENTUM(2,NJOB))
+    MOMENTUM = 0.0_DP
     DO II = 1,NUMPLM_GL
        IF (FORCING(1,II) <= ZERO) CYCLE
        JOB = II
@@ -706,8 +721,12 @@ MODULE MOD_PLUME
              IF (COUNTS(ROW) == 0) CYCLE
              SHARE = COUNTS(ROW)*REAL(RADII(ROW),DP)**2/SUM(COUNTS*REAL(RADII,DP)**2,COUNTS > 0)
              JOB = JOB+NUMPLM_GL
-             IF (OWNED_PLUME_NODE(SOURCE(1,II)) > 0) &
-                  TRANSPORT(:,JOB) = SHARE*FORCING(1,II)*FORCING(2:,II)
+             IF (OWNED_PLUME_NODE(SOURCE(1,II)) > 0) THEN
+                TRANSPORT(:,JOB) = SHARE*FORCING(1,II)*FORCING(2:,II)
+                NOZZLE = PIPE_DIRECTION(REAL(VANGLES(ROW),DP),REAL(HANGLES(ROW),DP))
+                MOMENTUM(:,JOB) = (SHARE*FORCING(1,II))**2 &
+                     /(COUNTS(ROW)*PI*REAL(RADII(ROW),DP)**2)*NOZZLE(1:2)
+             END IF
              CALL TRACK_LAGRANGIAN(II,ROW,SHARE)
           END DO
           CYCLE
@@ -722,6 +741,7 @@ MODULE MOD_PLUME
     END DO
 # if defined (MULTIPROCESSOR)
     IF (PAR) CALL MPI_ALLREDUCE(MPI_IN_PLACE,TRANSPORT,SIZE(TRANSPORT),MPI_DP,MPI_SUM,MPI_COMM_WORLD,IERR)
+    IF (PAR) CALL MPI_ALLREDUCE(MPI_IN_PLACE,MOMENTUM,SIZE(MOMENTUM),MPI_DP,MPI_SUM,MPI_COMM_WORLD,IERR)
 # endif
 
     DO JOB = 1,NJOB
@@ -753,9 +773,26 @@ MODULE MOD_PLUME
           IF (FABM_MODEL) FABMPLM(J,K,:) = (OLD_FLUX*FABMPLM(J,K,:)+PART*TRANSPORT(3:,JOB))/NEW_FLUX
 # endif
           FLXPLM(J,K) = NEW_FLUX
+          IF (PLUME_MOMENTUM) THEN
+             MXPLM(J,K) = MXPLM(J,K)+REAL(PART*MOMENTUM(1,JOB),SP)
+             MYPLM(J,K) = MYPLM(J,K)+REAL(PART*MOMENTUM(2,JOB),SP)
+          END IF
        END DO
     END DO
     CALL EXCHANGE_PLUME(FLXPLM,TPLM,SPLM)
+    ! Only the owner has values, and it knows all elements around its node.
+    DO J = 1,MT
+       IF (.NOT.ALLOCATED(ART)) EXIT
+       IF (OWNED_PLUME_NODE_LOCAL(J)) THEN
+          IF (ALL(MXPLM(J,:) == ZERO) .AND. ALL(MYPLM(J,:) == ZERO) &
+               .AND. ALL(QINPLM(J,:) == ZERO)) CYCLE
+          AROUND = SUM(REAL(ART(NBVE(J,1:NTVE(J))),DP))
+          MXPLM(J,:) = REAL(MXPLM(J,:)/AROUND,SP)
+          MYPLM(J,:) = REAL(MYPLM(J,:)/AROUND,SP)
+          QINPLM(J,:) = REAL(QINPLM(J,:)/AROUND,SP)
+       END IF
+    END DO
+    CALL EXCHANGE_PLUME(MXPLM,MYPLM,QINPLM)
 # if defined (FABM) && defined (MULTIPROCESSOR)
     IF (PAR .AND. FABM_MODEL) THEN
        ALLOCATE(BUFFER(0:MT,KB))
@@ -781,7 +818,8 @@ MODULE MOD_PLUME
       INTEGER, INTENT(IN) :: II,K,NUM
       REAL(SP), INTENT(IN) :: FLOW
       INTEGER :: I,J
-      REAL(DP) :: VOLUME
+      REAL(DP) :: VOLUME, AMBIENT(2), WEIGHTS
+      INTEGER :: L, ELEM
       DO I = 1,NUM
          J = NODES(I)
          ! Account for the actual rounded change in the FVCOM flux field.
@@ -790,6 +828,18 @@ MODULE MOD_PLUME
          VOLUME = VOLUME-FLXPLM(J,K)
          TRANSPORT(1,JOB) = TRANSPORT(1,JOB)+VOLUME*T1(J,K)
          TRANSPORT(2,JOB) = TRANSPORT(2,JOB)+VOLUME*S1(J,K)
+         IF (PLUME_MOMENTUM .AND. ALLOCATED(ART)) THEN
+            ! Area weighted velocity, the same weights as in the sink term.
+            AMBIENT = 0
+            WEIGHTS = 0
+            DO L = 1,NTVE(J)
+               ELEM = NBVE(J,L)
+               AMBIENT = AMBIENT+REAL(ART(ELEM),DP)*[U(ELEM,K),V(ELEM,K)]
+               WEIGHTS = WEIGHTS+ART(ELEM)
+            END DO
+            MOMENTUM(:,JOB) = MOMENTUM(:,JOB)+VOLUME*AMBIENT/WEIGHTS
+            QINPLM(J,K) = QINPLM(J,K)+REAL(VOLUME,SP)
+         END IF
 # if defined (FABM)
          IF (FABM_MODEL) TRANSPORT(3:,JOB) = TRANSPORT(3:,JOB)+VOLUME*FABM_ALL(J,K,:)
 # endif

@@ -1950,6 +1950,13 @@ MODULE ALL_VARS
        REAL(SP), ALLOCATABLE,TARGET :: FLXPLM(:,:)       !!PLUME FLUX FROM PLUME MODEL
        REAL(SP), ALLOCATABLE,TARGET :: TPLM(:,:)         !!PLUME TEMP FROM PLUME MODEL
        REAL(SP), ALLOCATABLE,TARGET :: SPLM(:,:)         !!PLUME SALINITY FROM PLUME MODEL
+# if defined (PLUME_CALCULATED)
+       ! Plume momentum exchange per node and layer, divided by the area of
+       ! the elements around the node.
+       REAL(SP), ALLOCATABLE,TARGET :: MXPLM(:,:)        !!x-momentum released [m^2/s^2]
+       REAL(SP), ALLOCATABLE,TARGET :: MYPLM(:,:)        !!y-momentum released [m^2/s^2]
+       REAL(SP), ALLOCATABLE,TARGET :: QINPLM(:,:)       !!entrained volume flux [m/s]
+# endif
 # if defined (FABM)
        REAL(SP), ALLOCATABLE,TARGET :: FABMPLM(:,:,:)    !!PLUME FABM TRACERS FROM PLUME MODEL
        REAL(SP), ALLOCATABLE,TARGET :: FPLM_TMP(:,:)     !!TEMPORARY PLUME STORAGE (SHOULD NOT BE HERE, STORE IT IN THE MODULE)!!!

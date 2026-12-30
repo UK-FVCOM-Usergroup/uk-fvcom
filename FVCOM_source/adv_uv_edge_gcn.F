@@ -1118,6 +1118,21 @@
      END IF
    END IF
 
+# if defined (PLUME_CALCULATED)
+   !PLUME MOMENTUM: release minus entrainment of the local velocity
+   IF(NUMPLM_GL > 0) THEN
+     DO I=1,N
+       DO K=1,KBM1
+         DO II=1,3
+           I1=NV(I,II)
+           XFLUX(I,K)=XFLUX(I,K)-ART(I)*(MXPLM(I1,K)-QINPLM(I1,K)*U(I,K))
+           YFLUX(I,K)=YFLUX(I,K)-ART(I)*(MYPLM(I1,K)-QINPLM(I1,K)*V(I,K))
+         END DO
+       END DO
+     END DO
+   END IF
+# endif
+
    !ADJUST FLUX AT OPEN BOUNDARY MEAN FLOW
 #  if defined (MEAN_FLOW)
    IF(nmfcell_i > 0) THEN

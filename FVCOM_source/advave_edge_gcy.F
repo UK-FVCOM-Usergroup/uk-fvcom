@@ -695,6 +695,19 @@
      END IF
    END IF
 
+#  if defined (PLUME_CALCULATED)
+!  PLUME MOMENTUM, SUMMED OVER THE LAYERS
+   IF(NUMPLM_GL > 0) THEN
+     DO K=1,N
+       DO J=1,3
+         I1=NV(K,J)
+         XFLUX(K)=XFLUX(K)-ART(K)*SUM(MXPLM(I1,1:KBM1)-QINPLM(I1,1:KBM1)*U(K,1:KBM1))
+         YFLUX(K)=YFLUX(K)-ART(K)*SUM(MYPLM(I1,1:KBM1)-QINPLM(I1,1:KBM1)*V(K,1:KBM1))
+       END DO
+     END DO
+   END IF
+#  endif
+
 #  if defined (SEMI_IMPLICIT) 
    IF(STAGE==0) THEN
 
